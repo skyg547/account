@@ -1,0 +1,30 @@
+diff --git a/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java b/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
+index 404483acc1a78a01bdb05ac2ddb4ff83dea92e45..c5f64274a110e1342375e8066a02ad741b410398 100644
+--- a/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
++++ b/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
+@@ -66,6 +66,8 @@ void localDefaultsUseNativeRepositoryAndRepositoryAwareReadiness() {
+         assertThat(properties.getProperty("encrypt.key")).isEqualTo("${ENCRYPT_KEY:account-config-server-secret-key}");
+         assertThat(properties.getProperty("spring.profiles.active"))
+                 .isEqualTo("${SPRING_PROFILES_ACTIVE:native}");
++        assertThat(properties.getProperty("spring.cloud.config.server.encrypt.enabled"))
++                .isEqualTo("false");
+         assertThat(properties.getProperty("spring.cloud.config.server.native.search-locations"))
+                 .isEqualTo("${CONFIG_REPO_LOCATION:file:./config-repo}");
+         assertThat(properties.getProperty("spring.cloud.config.server.health.repositories.master-data.name"))
+@@ -76,6 +78,16 @@ void localDefaultsUseNativeRepositoryAndRepositoryAwareReadiness() {
+                 .isEqualTo("readinessState,configRepository");
+     }
+ 
++    @Test
++    void encryptEndpointIsDisabledByDefaultToPreventUnauthorizedExposure() {
++        Properties properties = loadProperties(resolveFromRepositoryRoot(
++                "config-server", "src", "main", "resources", "application.yml"));
++
++        assertThat(properties.getProperty("spring.cloud.config.server.encrypt.enabled"))
++                .as("Config Server encrypt/decrypt endpoint should be disabled by default")
++                .isEqualTo("false");
++    }
++
+     @Test
+     void productionProfileUsesGitBackendAndPropertyEncryption() {
+         Properties prodProperties = loadProperties(resolveFromRepositoryRoot(

@@ -1,0 +1,100 @@
+diff --git a/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java b/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
+index 7ec3488f79b6d0efab49f7e2d743f6b80097bdfa..d4893aa5b2519ab11fc4acb56b516810fb9358f7 100644
+--- a/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
++++ b/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
+@@ -162,6 +162,30 @@ void devAndProdProfilesSucceedWithInjectedCredentials() {
+         }
+     }
+ 
++    @Test
++    @DisplayName("demo user seed runner는 local 프로파일에서만 활성화되고 dev/prod에서는 비활성화된다")
++    void demoUserSeedRunnerIsolatedToLocalProfile() {
++        String jwtSecret = ephemeralValue();
++        String internalToken = ephemeralValue();
++
++        // 1. local profile: AuthUserSeedRunner bean is present
++        try (ConfigurableApplicationContext localCtx = localContext(jwtSecret, internalToken)) {
++            assertThat(localCtx.containsBean("authUserSeedRunner")).isTrue();
++        }
++
++        // 2. dev profile: AuthUserSeedRunner bean is NOT present
++        try (ConfigurableApplicationContext devCtx =
++                fullApplicationContext("dev", jwtSecret, internalToken)) {
++            assertThat(devCtx.containsBean("authUserSeedRunner")).isFalse();
++        }
++
++        // 3. prod profile: AuthUserSeedRunner bean is NOT present
++        try (ConfigurableApplicationContext prodCtx =
++                fullApplicationContext("prod", jwtSecret, internalToken)) {
++            assertThat(prodCtx.containsBean("authUserSeedRunner")).isFalse();
++        }
++    }
++
+     @Test
+     @DisplayName("Auth API 모듈만이 실행 가능한 Boot JAR 애플리케이션이다")
+     void onlyAuthApiIsExecutableApplication() throws Exception {
+@@ -198,6 +222,34 @@ private ConfigurableApplicationContext localContext(String jwtSecret, String int
+                 .run();
+     }
+ 
++    private ConfigurableApplicationContext fullApplicationContext(
++            String profile, String jwtSecret, String internalToken) {
++        Map<String, Object> overrides = new LinkedHashMap<>();
++        overrides.put("spring.profiles.active", profile);
++        overrides.put("auth.jwt.secret", jwtSecret);
++        overrides.put("auth.internal-api.token", internalToken);
++        overrides.put("spring.datasource.url", "jdbc:h2:mem:auth_policy_test_" + profile + ";DB_CLOSE_DELAY=-1;MODE=PostgreSQL");
++        overrides.put("spring.datasource.driver-class-name", "org.h2.Driver");
++        overrides.put("spring.jpa.hibernate.ddl-auto", "none");
++        overrides.put("spring.flyway.enabled", "false");
++        overrides.put("spring.cloud.config.enabled", "false");
++        overrides.put("spring.cloud.discovery.enabled", "false");
++        StandardEnvironment environment = new StandardEnvironment();
++        environment.getPropertySources().addFirst(new MapPropertySource("testOverrides", overrides));
++
++        return new SpringApplicationBuilder(AuthApplication.class)
++                .environment(environment)
++                .web(WebApplicationType.NONE)
++                .registerShutdownHook(false)
++                .properties(
++                        "spring.config.location="
++                                + repositoryRoot()
++                                        .resolve("auth/api/src/main/resources/")
++                                        .toUri(),
++                        "spring.main.banner-mode=off")
++                .run();
++    }
++
+     private ConfigurableApplicationContext securityPolicyContext(
+             String profile, String jwtSecret, String internalToken) {
+         Map<String, Object> overrides = new LinkedHashMap<>();
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserSeedRunner.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserSeedRunner.java
+index 7dac9f71dcf0bd3e24868aed187f0e7cb0d05bbc..e3a6128992130bb2dceced2b769fa0b1fbe2fe7d 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserSeedRunner.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserSeedRunner.java
+@@ -5,10 +5,18 @@
+ import org.springframework.boot.ApplicationArguments;
+ import org.springframework.boot.ApplicationRunner;
+ import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
++import org.springframework.context.annotation.Profile;
+ import org.springframework.stereotype.Component;
+ import org.springframework.transaction.annotation.Transactional;
+ 
++/**
++ * 로컬 개발 및 테스트 환경('local' 프로파일)에서만 동작하는 데모 사용자 시드 러너입니다.
++ *
++ * <p>운영(prod)이나 통합 개발(dev) 환경에 실수로 auth.users 속성이 주입되더라도
++ * 데모 계정이 자동 생성되는 보안 사고를 원천 방지하기 위해 @Profile("local")로 엄격히 격리합니다.</p>
++ */
+ @Component
++@Profile("local")
+ @RequiredArgsConstructor
+ @ConditionalOnProperty(prefix = "auth.persistence", name = "mode", havingValue = "jpa", matchIfMissing = true)
+ class AuthUserSeedRunner implements ApplicationRunner {
+@@ -26,4 +34,4 @@ public void run(ApplicationArguments args) {
+                 .map(AuthUserJpaEntity::fromConfiguredUser)
+                 .forEach(repository::save);
+     }
+-}
++}
+\ No newline at end of file

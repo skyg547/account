@@ -1,0 +1,1312 @@
+diff --git a/auth/api/src/main/java/com/ho/account/auth/api/web/PersonalAccessTokenController.java b/auth/api/src/main/java/com/ho/account/auth/api/web/PersonalAccessTokenController.java
+index 338bccf30e831cdaf635271c87c0bc705cd9c897..a8bc84c804d9ef6fceaa9596d3885b5d71c2004e 100644
+--- a/auth/api/src/main/java/com/ho/account/auth/api/web/PersonalAccessTokenController.java
++++ b/auth/api/src/main/java/com/ho/account/auth/api/web/PersonalAccessTokenController.java
+@@ -2,9 +2,13 @@
+ 
+ import com.ho.account.auth.core.application.model.PersonalAccessTokenCreateResponse;
+ import com.ho.account.auth.core.application.model.PersonalAccessTokenDto;
+-import com.ho.account.auth.core.application.service.PersonalAccessTokenService;
++import com.ho.account.auth.core.application.exception.PatAccessDeniedException;
++import com.ho.account.auth.core.application.exception.PatAuthenticationException;
++import com.ho.account.auth.core.application.port.in.PersonalAccessTokenUseCase;
+ import java.util.List;
+ import lombok.RequiredArgsConstructor;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpStatus;
+ import org.springframework.http.ResponseEntity;
+ import org.springframework.web.bind.annotation.*;
+ 
+@@ -20,7 +24,7 @@
+ @RequiredArgsConstructor
+ public class PersonalAccessTokenController {
+ 
+-    private final PersonalAccessTokenService patService;
++    private final PersonalAccessTokenUseCase patUseCase;
+ 
+     public record CreatePatRequest(String username, String tokenName, Integer expireDays) {}
+ 
+@@ -29,12 +33,14 @@ public record CreatePatRequest(String username, String tokenName, Integer expire
+      *    (원문 토큰 pat_live_... 은 보안상 생성 직후 응답에서 1회만 제공)
+      */
+     @PostMapping("/pat")
+-    public ResponseEntity<PersonalAccessTokenCreateResponse> createPat(@RequestBody CreatePatRequest request) {
+-        String username = (request.username() != null && !request.username().isBlank()) ? request.username() : "admin";
++    public ResponseEntity<PersonalAccessTokenCreateResponse> createPat(
++            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization,
++            @RequestBody CreatePatRequest request) {
++        // The legacy username field is accepted for compatibility, but never selects the PAT owner.
+         String tokenName = (request.tokenName() != null && !request.tokenName().isBlank()) ? request.tokenName() : "My AI Agent Key";
+         int days = (request.expireDays() != null && request.expireDays() > 0) ? request.expireDays() : 90;
+ 
+-        PersonalAccessTokenCreateResponse response = patService.createToken(username, tokenName, days);
++        PersonalAccessTokenCreateResponse response = patUseCase.createToken(authorization, tokenName, days);
+         return ResponseEntity.ok(response);
+     }
+ 
+@@ -42,8 +48,9 @@ public ResponseEntity<PersonalAccessTokenCreateResponse> createPat(@RequestBody
+      * 2. 내 PAT 토큰 목록 조회
+      */
+     @GetMapping("/pat")
+-    public ResponseEntity<List<PersonalAccessTokenDto>> getMyPats(@RequestParam(defaultValue = "admin") String username) {
+-        List<PersonalAccessTokenDto> list = patService.getUserTokens(username);
++    public ResponseEntity<List<PersonalAccessTokenDto>> getMyPats(
++            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
++        List<PersonalAccessTokenDto> list = patUseCase.getUserTokens(authorization);
+         return ResponseEntity.ok(list);
+     }
+ 
+@@ -53,8 +60,8 @@ public ResponseEntity<List<PersonalAccessTokenDto>> getMyPats(@RequestParam(defa
+     @DeleteMapping("/pat/{id}")
+     public ResponseEntity<Void> revokeMyPat(
+             @PathVariable String id,
+-            @RequestParam(defaultValue = "admin") String username) {
+-        boolean success = patService.revokeToken(username, id, false);
++            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
++        boolean success = patUseCase.revokeOwnToken(authorization, id);
+         return success ? ResponseEntity.noContent().build() : ResponseEntity.notFound().build();
+     }
+ 
+@@ -62,8 +69,9 @@ public ResponseEntity<Void> revokeMyPat(
+      * 4. [관리자 전용] 전사 모든 사용자 PAT 토큰 감시 조회
+      */
+     @GetMapping("/admin/pat")
+-    public ResponseEntity<List<PersonalAccessTokenDto>> getAllPatsForAdmin() {
+-        List<PersonalAccessTokenDto> list = patService.getAllTokensForAdmin();
++    public ResponseEntity<List<PersonalAccessTokenDto>> getAllPatsForAdmin(
++            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
++        List<PersonalAccessTokenDto> list = patUseCase.getAllTokensForAdmin(authorization);
+         return ResponseEntity.ok(list);
+     }
+ 
+@@ -71,8 +79,20 @@ public ResponseEntity<List<PersonalAccessTokenDto>> getAllPatsForAdmin() {
+      * 5. [관리자 전용] 특정 사용자 PAT 토큰 강제 폐기 (Admin Force Revoke)
+      */
+     @DeleteMapping("/admin/pat/{id}")
+-    public ResponseEntity<Void> forceRevokePatByAdmin(@PathVariable String id) {
+-        boolean success = patService.revokeToken("admin", id, true);
++    public ResponseEntity<Void> forceRevokePatByAdmin(
++            @PathVariable String id,
++            @RequestHeader(value = HttpHeaders.AUTHORIZATION, required = false) String authorization) {
++        boolean success = patUseCase.revokeTokenForAdmin(authorization, id);
+         return success ? ResponseEntity.noContent().build() : ResponseEntity.notFound().build();
+     }
++
++    @ExceptionHandler(PatAuthenticationException.class)
++    public ResponseEntity<Void> handlePatAuthentication() {
++        return ResponseEntity.status(HttpStatus.UNAUTHORIZED).build();
++    }
++
++    @ExceptionHandler(PatAccessDeniedException.class)
++    public ResponseEntity<Void> handlePatAccessDenied() {
++        return ResponseEntity.status(HttpStatus.FORBIDDEN).build();
++    }
+ }
+diff --git a/auth/api/src/main/resources/db/migration/V74__auth_pat_lifecycle_events.sql b/auth/api/src/main/resources/db/migration/V74__auth_pat_lifecycle_events.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..bb05abc1bc0420a4a3ac3b921ac03d1fb1069728
+--- /dev/null
++++ b/auth/api/src/main/resources/db/migration/V74__auth_pat_lifecycle_events.sql
+@@ -0,0 +1,17 @@
++-- PAT ownership uses the same username width as auth_users.
++ALTER TABLE auth_personal_access_tokens
++    ALTER COLUMN username SET DATA TYPE VARCHAR(80);
++
++CREATE TABLE IF NOT EXISTS auth_pat_lifecycle_events (
++    event_id VARCHAR(36) PRIMARY KEY,
++    token_id VARCHAR(36) NOT NULL,
++    action VARCHAR(16) NOT NULL,
++    actor_username VARCHAR(80) NOT NULL,
++    owner_username VARCHAR(80) NOT NULL,
++    occurred_at TIMESTAMP NOT NULL,
++    CONSTRAINT ck_auth_pat_lifecycle_events_action
++        CHECK (action IN ('CREATED', 'REVOKED'))
++);
++
++CREATE INDEX IF NOT EXISTS idx_auth_pat_lifecycle_events_token
++    ON auth_pat_lifecycle_events (token_id);
+diff --git a/auth/api/src/test/java/com/ho/account/auth/api/web/PersonalAccessTokenHttpIntegrationTest.java b/auth/api/src/test/java/com/ho/account/auth/api/web/PersonalAccessTokenHttpIntegrationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d0b0c095e20122445a19d019cecbd796c36dc512
+--- /dev/null
++++ b/auth/api/src/test/java/com/ho/account/auth/api/web/PersonalAccessTokenHttpIntegrationTest.java
+@@ -0,0 +1,330 @@
++package com.ho.account.auth.api.web;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.delete;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import com.fasterxml.jackson.databind.JsonNode;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.ho.account.auth.AuthApplication;
++import com.ho.account.auth.core.application.port.out.TokenIssuerPort;
++import com.ho.account.auth.core.domain.model.RoleAssignment;
++import com.ho.account.auth.core.infrastructure.config.AuthModuleProperties;
++import com.ho.account.auth.core.infrastructure.security.JwtTokenIssuer;
++import com.ho.account.auth.core.infrastructure.security.PasswordEncoderPolicy;
++import java.security.SecureRandom;
++import java.time.Instant;
++import java.util.Base64;
++import java.util.List;
++import java.util.Map;
++import java.util.UUID;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.autoconfigure.web.servlet.AutoConfigureMockMvc;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.http.MediaType;
++import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.test.context.ActiveProfiles;
++import org.springframework.test.context.DynamicPropertyRegistry;
++import org.springframework.test.context.DynamicPropertySource;
++import org.springframework.test.web.servlet.MockMvc;
++
++/** Exercises the real HTTP, JWT verification, use case, and JPA boundaries together. */
++@SpringBootTest(
++        classes = AuthApplication.class,
++        webEnvironment = SpringBootTest.WebEnvironment.MOCK,
++        properties = {
++                "spring.cloud.config.enabled=false",
++                "spring.cloud.discovery.enabled=false",
++                "spring.cloud.loadbalancer.enabled=false",
++                "spring.cloud.vault.enabled=false",
++                "eureka.client.enabled=false",
++                "management.tracing.enabled=false",
++                "spring.data.redis.repositories.enabled=false",
++                "spring.datasource.url=jdbc:h2:mem:pat-authority;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DATABASE_TO_LOWER=TRUE",
++                "spring.datasource.driver-class-name=org.h2.Driver",
++                "spring.jpa.hibernate.ddl-auto=validate",
++                "spring.flyway.enabled=true",
++                "auth.persistence.mode=jpa",
++                "auth.master-data.enabled=false",
++                "auth.login-security.store=memory"
++        })
++@AutoConfigureMockMvc
++@ActiveProfiles("local")
++class PersonalAccessTokenHttpIntegrationTest {
++    private static final String JWT_SECRET = randomSecret();
++    private static final String INTERNAL_TOKEN = randomSecret();
++    private static final String ALICE = "patAlice";
++    private static final String CASE_VARIANT = "PatAlice";
++    private static final String BOB = "patBob";
++    private static final String ADMIN = "patAdmin";
++    private static final String LONG_USER = "p".repeat(80);
++
++    @Autowired private MockMvc mockMvc;
++    @Autowired private JdbcTemplate jdbc;
++    @Autowired private TokenIssuerPort tokenIssuer;
++    @Autowired private ObjectMapper objectMapper;
++
++    @DynamicPropertySource
++    static void securityProperties(DynamicPropertyRegistry registry) {
++        registry.add("auth.jwt.secret", () -> JWT_SECRET);
++        registry.add("auth.internal-api.token", () -> INTERNAL_TOKEN);
++    }
++
++    @BeforeEach
++    void resetUsersAndTokens() {
++        jdbc.update("delete from auth_pat_lifecycle_events");
++        jdbc.update("delete from auth_personal_access_tokens");
++        jdbc.update("delete from auth_role_assignments where username in (?, ?, ?, ?, ?)",
++                ALICE, CASE_VARIANT, BOB, ADMIN, LONG_USER);
++        jdbc.update("delete from auth_users where username in (?, ?, ?, ?, ?)",
++                ALICE, CASE_VARIANT, BOB, ADMIN, LONG_USER);
++        insertUser(ALICE, "ROLE_USER");
++        insertUser(CASE_VARIANT, "ROLE_USER");
++        insertUser(BOB, "ROLE_USER");
++        insertUser(ADMIN, "ROLE_SYSTEM_ADMIN");
++        insertUser(LONG_USER, "ROLE_USER");
++    }
++
++    @Test
++    void anonymousCannotCreateListOrRevokeEvenWithClaimedIdentityOrRoleHeaders() throws Exception {
++        mockMvc.perform(post("/api/auth/pat")
++                        .contentType(MediaType.APPLICATION_JSON)
++                        .header("X-Auth-User", ADMIN)
++                        .header("X-Auth-Roles", "ROLE_SYSTEM_ADMIN")
++                        .content("{\"username\":\"patAdmin\",\"tokenName\":\"spoofed\"}"))
++                .andExpect(status().isUnauthorized());
++        mockMvc.perform(get("/api/auth/pat").param("username", ADMIN))
++                .andExpect(status().isUnauthorized());
++        mockMvc.perform(get("/api/auth/admin/pat")
++                        .header("X-Auth-User", ADMIN)
++                        .header("X-Auth-Roles", "ROLE_SYSTEM_ADMIN"))
++                .andExpect(status().isUnauthorized());
++        mockMvc.perform(delete("/api/auth/pat/nonexistent").param("username", ADMIN))
++                .andExpect(status().isUnauthorized());
++        mockMvc.perform(delete("/api/auth/admin/pat/nonexistent")
++                        .header("X-Auth-Roles", "ROLE_SYSTEM_ADMIN"))
++                .andExpect(status().isUnauthorized());
++        assertThat(jdbc.queryForObject("select count(*) from auth_personal_access_tokens", Integer.class))
++                .isZero();
++    }
++
++    @Test
++    void ownerCanCreateListAndRevokeWhileSpoofedBodyAndQueryOwnerAreIgnored() throws Exception {
++        String aliceBearer = bearer(ALICE, "ROLE_USER");
++        JsonNode created = create(aliceBearer, "{\"username\":\"patBob\",\"tokenName\":\"owner key\"}");
++        String id = created.get("id").asText();
++
++        assertThat(created.get("username").asText()).isEqualTo(ALICE);
++        assertThat(created.get("rawToken").asText()).startsWith("pat_live_");
++        mockMvc.perform(get("/api/auth/pat")
++                        .header("Authorization", aliceBearer)
++                        .param("username", BOB))
++                .andExpect(status().isOk())
++                .andExpect(result -> {
++                    JsonNode listed = objectMapper.readTree(result.getResponse().getContentAsString());
++                    assertThat(listed.size()).isEqualTo(1);
++                    assertThat(listed.get(0).get("id").asText()).isEqualTo(id);
++                    assertThat(listed.get(0).get("username").asText()).isEqualTo(ALICE);
++                    assertThat(listed.get(0).has("rawToken")).isFalse();
++                });
++        mockMvc.perform(delete("/api/auth/pat/{id}", id)
++                        .header("Authorization", aliceBearer)
++                        .param("username", BOB))
++                .andExpect(status().isNoContent());
++        assertThat(jdbc.queryForObject(
++                "select status from auth_personal_access_tokens where id = ?", String.class, id))
++                .isEqualTo("REVOKED");
++        assertThat(eventsFor(id)).extracting(row -> row.get("action"))
++                .containsExactlyInAnyOrder("CREATED", "REVOKED");
++        assertThat(eventsFor(id)).allSatisfy(row -> {
++            assertThat(row.get("actor_username")).isEqualTo(ALICE);
++            assertThat(row.get("owner_username")).isEqualTo(ALICE);
++            assertThat(row).doesNotContainKeys("raw_token", "token_hash");
++        });
++    }
++
++    @Test
++    void ordinaryUserCannotSeeOrRevokeAnotherUsersTokenOrUseAdminRoutes() throws Exception {
++        String bobId = create(bearer(BOB, "ROLE_USER"), "{\"tokenName\":\"bob key\"}")
++                .get("id").asText();
++        String aliceBearer = bearer(ALICE, "ROLE_USER");
++
++        mockMvc.perform(get("/api/auth/pat")
++                        .header("Authorization", aliceBearer)
++                        .param("username", BOB))
++                .andExpect(status().isOk())
++                .andExpect(result -> assertThat(objectMapper.readTree(
++                        result.getResponse().getContentAsString()).size()).isZero());
++        mockMvc.perform(delete("/api/auth/pat/{id}", bobId)
++                        .header("Authorization", aliceBearer)
++                        .param("username", BOB))
++                .andExpect(status().isNotFound());
++        mockMvc.perform(get("/api/auth/admin/pat")
++                        .header("Authorization", aliceBearer)
++                        .header("X-Auth-Roles", "ROLE_SYSTEM_ADMIN"))
++                .andExpect(status().isForbidden());
++        mockMvc.perform(delete("/api/auth/admin/pat/{id}", bobId)
++                        .header("Authorization", aliceBearer)
++                        .header("X-Auth-Roles", "ROLE_SYSTEM_ADMIN"))
++                .andExpect(status().isForbidden());
++        assertThat(jdbc.queryForObject(
++                "select status from auth_personal_access_tokens where id = ?", String.class, bobId))
++                .isEqualTo("ACTIVE");
++        assertThat(eventsFor(bobId)).hasSize(1);
++    }
++
++    @Test
++    void signedAdministratorClaimDoesNotPromoteAnOrdinaryCurrentUser() throws Exception {
++        // The credential is signed with the real issuer, but current AuthUser roles govern authority.
++        String staleOrMisstatedRole = bearer(ALICE, "ROLE_SYSTEM_ADMIN");
++        mockMvc.perform(get("/api/auth/admin/pat")
++                        .header("Authorization", staleOrMisstatedRole))
++                .andExpect(status().isForbidden());
++        mockMvc.perform(delete("/api/auth/admin/pat/nonexistent")
++                        .header("Authorization", staleOrMisstatedRole))
++                .andExpect(status().isForbidden());
++    }
++
++    @Test
++    void verifiedAdministratorCanListAndForceRevokeAcrossOwners() throws Exception {
++        String bobId = create(bearer(BOB, "ROLE_USER"), "{\"tokenName\":\"bob key\"}")
++                .get("id").asText();
++        String adminBearer = bearer(ADMIN, "ROLE_SYSTEM_ADMIN");
++
++        mockMvc.perform(get("/api/auth/admin/pat")
++                        .header("Authorization", adminBearer))
++                .andExpect(status().isOk())
++                .andExpect(result -> {
++                    JsonNode listed = objectMapper.readTree(result.getResponse().getContentAsString());
++                    assertThat(listed.size()).isEqualTo(1);
++                    assertThat(listed.get(0).get("id").asText()).isEqualTo(bobId);
++                });
++        mockMvc.perform(delete("/api/auth/admin/pat/{id}", bobId)
++                        .header("Authorization", adminBearer))
++                .andExpect(status().isNoContent());
++        assertThat(eventsFor(bobId)).extracting(row -> row.get("actor_username"))
++                .containsExactlyInAnyOrder(BOB, ADMIN);
++        assertThat(eventsFor(bobId)).extracting(row -> row.get("owner_username"))
++                .containsExactly(BOB, BOB);
++    }
++
++    @Test
++    void accountNamesDifferingOnlyByCaseRemainSeparateOwners() throws Exception {
++        String aliceId = create(bearer(ALICE, "ROLE_USER"), "{\"tokenName\":\"case key\"}")
++                .get("id").asText();
++        String variantBearer = bearer(CASE_VARIANT, "ROLE_USER");
++
++        mockMvc.perform(get("/api/auth/pat").header("Authorization", variantBearer))
++                .andExpect(status().isOk())
++                .andExpect(result -> assertThat(objectMapper.readTree(
++                        result.getResponse().getContentAsString()).size()).isZero());
++        mockMvc.perform(delete("/api/auth/pat/{id}", aliceId)
++                        .header("Authorization", variantBearer))
++                .andExpect(status().isNotFound());
++        assertThat(jdbc.queryForObject(
++                "select status from auth_personal_access_tokens where id = ?", String.class, aliceId))
++                .isEqualTo("ACTIVE");
++    }
++
++    @Test
++    void maximumLengthCanonicalAuthUserCanOwnAPat() throws Exception {
++        JsonNode created = create(bearer(LONG_USER, "ROLE_USER"),
++                "{\"tokenName\":\"long owner key\"}");
++        assertThat(created.get("username").asText()).isEqualTo(LONG_USER);
++        assertThat(jdbc.queryForObject(
++                "select username from auth_personal_access_tokens where id = ?", String.class,
++                created.get("id").asText())).isEqualTo(LONG_USER);
++    }
++
++    @Test
++    void invalidExpiredAndUnverifiableBearerCannotAccessPatRoutes() throws Exception {
++        String expired = "Bearer " + tokenIssuer.issue(
++                subject(ALICE, "ROLE_USER", 1L), Instant.now().minusSeconds(7200)).token();
++        AuthModuleProperties attackerProperties = new AuthModuleProperties();
++        attackerProperties.getJwt().setSecret(randomSecret());
++        String forged = "Bearer " + new JwtTokenIssuer(attackerProperties).issue(
++                subject(ADMIN, "ROLE_SYSTEM_ADMIN", 1L), Instant.now()).token();
++        String absentUser = bearer("patMissing", "ROLE_USER");
++        for (String authorization : List.of(
++                "Bearer invalid.jwt.value", expired, forged, absentUser, "Bearer pat_live_fake")) {
++            mockMvc.perform(post("/api/auth/pat")
++                            .header("Authorization", authorization)
++                            .contentType(MediaType.APPLICATION_JSON)
++                            .content("{\"tokenName\":\"forbidden\"}"))
++                    .andExpect(status().isUnauthorized());
++            mockMvc.perform(get("/api/auth/admin/pat")
++                            .header("Authorization", authorization))
++                    .andExpect(status().isUnauthorized());
++        }
++        assertThat(jdbc.queryForObject("select count(*) from auth_personal_access_tokens", Integer.class))
++                .isZero();
++    }
++
++    @Test
++    void currentAccountStateAndRoleVersionOverridePreviouslyIssuedClaims() throws Exception {
++        String adminBearer = bearer(ADMIN, "ROLE_SYSTEM_ADMIN");
++        jdbc.update("update auth_users set role_version = 2 where username = ?", ADMIN);
++        mockMvc.perform(get("/api/auth/admin/pat").header("Authorization", adminBearer))
++                .andExpect(status().isUnauthorized());
++
++        String refreshed = bearer(ADMIN, "ROLE_SYSTEM_ADMIN", 2L);
++        jdbc.update("update auth_users set account_locked = true where username = ?", ADMIN);
++        mockMvc.perform(get("/api/auth/admin/pat").header("Authorization", refreshed))
++                .andExpect(status().isUnauthorized());
++        jdbc.update("update auth_users set account_locked = false, account_active = false where username = ?", ADMIN);
++        mockMvc.perform(get("/api/auth/admin/pat").header("Authorization", refreshed))
++                .andExpect(status().isUnauthorized());
++        jdbc.update("update auth_users set account_active = true where username = ?", ADMIN);
++        jdbc.update("delete from auth_role_assignments where username = ?", ADMIN);
++        jdbc.update("insert into auth_role_assignments(username, role_code, data_scope, approved) values (?, ?, ?, ?)",
++                ADMIN, "ROLE_USER", "GLOBAL", true);
++        mockMvc.perform(get("/api/auth/admin/pat").header("Authorization", refreshed))
++                .andExpect(status().isForbidden());
++    }
++
++    private JsonNode create(String bearer, String body) throws Exception {
++        String response = mockMvc.perform(post("/api/auth/pat")
++                        .header("Authorization", bearer)
++                        .contentType(MediaType.APPLICATION_JSON)
++                        .content(body))
++                .andExpect(status().isOk())
++                .andReturn().getResponse().getContentAsString();
++        return objectMapper.readTree(response);
++    }
++
++    private String bearer(String username, String role) {
++        return bearer(username, role, 1L);
++    }
++
++    private String bearer(String username, String role, long version) {
++        return "Bearer " + tokenIssuer.issue(subject(username, role, version), Instant.now()).token();
++    }
++
++    private TokenIssuerPort.TokenSubject subject(String username, String role, long version) {
++        return new TokenIssuerPort.TokenSubject(username, null,
++                List.of(RoleAssignment.approved(role)), version);
++    }
++
++    private List<Map<String, Object>> eventsFor(String id) {
++        return jdbc.queryForList("select action, actor_username, owner_username from auth_pat_lifecycle_events "
++                + "where token_id = ?", id);
++    }
++
++    private void insertUser(String username, String role) {
++        jdbc.update("insert into auth_users(username, stored_password, account_active, account_locked, role_version) "
++                        + "values (?, ?, ?, ?, ?)", username,
++                PasswordEncoderPolicy.encode(UUID.randomUUID().toString(), 4), true, false, 1L);
++        jdbc.update("insert into auth_role_assignments(username, role_code, data_scope, approved) "
++                        + "values (?, ?, ?, ?)", username, role, "GLOBAL", true);
++    }
++
++    private static String randomSecret() {
++        byte[] bytes = new byte[32];
++        new SecureRandom().nextBytes(bytes);
++        return Base64.getUrlEncoder().withoutPadding().encodeToString(bytes);
++    }
++}
+diff --git a/auth/build.gradle b/auth/build.gradle
+new file mode 100644
+index 0000000000000000000000000000000000000000..550c14198d3e138efc82bfd96df27a0651155d00
+--- /dev/null
++++ b/auth/build.gradle
+@@ -0,0 +1,4 @@
++// The auth parent has no sources; its test task is the module-level verification entrypoint.
++tasks.named('test') {
++    dependsOn ':auth:core:test', ':auth:api:test'
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/exception/PatAccessDeniedException.java b/auth/core/src/main/java/com/ho/account/auth/core/application/exception/PatAccessDeniedException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..98a6c28346ffdd4fd80cd706499e8c9ab6683143
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/exception/PatAccessDeniedException.java
+@@ -0,0 +1,8 @@
++package com.ho.account.auth.core.application.exception;
++
++public class PatAccessDeniedException extends RuntimeException {
++
++    public PatAccessDeniedException() {
++        super("Administrator authority required.");
++    }
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/exception/PatAuthenticationException.java b/auth/core/src/main/java/com/ho/account/auth/core/application/exception/PatAuthenticationException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef10813c9afdeba4f58bf54e4a79f984350815d4
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/exception/PatAuthenticationException.java
+@@ -0,0 +1,8 @@
++package com.ho.account.auth.core.application.exception;
++
++public class PatAuthenticationException extends RuntimeException {
++
++    public PatAuthenticationException() {
++        super("Authentication required.");
++    }
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/model/PatActor.java b/auth/core/src/main/java/com/ho/account/auth/core/application/model/PatActor.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1f5c90506af44dff660fde1bd1da636294bc246e
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/model/PatActor.java
+@@ -0,0 +1,11 @@
++package com.ho.account.auth.core.application.model;
++
++/** The canonical current account and authority established from a verified credential. */
++public record PatActor(String username, boolean systemAdmin) {
++
++    public PatActor {
++        if (username == null || username.isBlank()) {
++            throw new IllegalArgumentException("PAT actor username is required.");
++        }
++    }
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/port/in/PersonalAccessTokenUseCase.java b/auth/core/src/main/java/com/ho/account/auth/core/application/port/in/PersonalAccessTokenUseCase.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..79e17d954a84cbe71ab1d5b065121af531bcc0dd
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/port/in/PersonalAccessTokenUseCase.java
+@@ -0,0 +1,19 @@
++package com.ho.account.auth.core.application.port.in;
++
++import com.ho.account.auth.core.application.model.PersonalAccessTokenCreateResponse;
++import com.ho.account.auth.core.application.model.PersonalAccessTokenDto;
++import java.util.List;
++
++/** PAT management operations bound to the verified Authorization header. */
++public interface PersonalAccessTokenUseCase {
++
++    PersonalAccessTokenCreateResponse createToken(String authorizationHeader, String tokenName, int expireDays);
++
++    List<PersonalAccessTokenDto> getUserTokens(String authorizationHeader);
++
++    List<PersonalAccessTokenDto> getAllTokensForAdmin(String authorizationHeader);
++
++    boolean revokeOwnToken(String authorizationHeader, String tokenId);
++
++    boolean revokeTokenForAdmin(String authorizationHeader, String tokenId);
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PatCredentialVerifierPort.java b/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PatCredentialVerifierPort.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e458c2d113f4f332b83a0319f328dc340da65ef9
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PatCredentialVerifierPort.java
+@@ -0,0 +1,9 @@
++package com.ho.account.auth.core.application.port.out;
++
++import com.ho.account.auth.core.application.model.PatActor;
++
++/** Verifies a bearer credential against its signature and the current AuthUser. */
++public interface PatCredentialVerifierPort {
++
++    PatActor verify(String authorizationHeader);
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PatLifecycleEventPort.java b/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PatLifecycleEventPort.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..19756d3f3844304662b0192a32015f93546d8bcf
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PatLifecycleEventPort.java
+@@ -0,0 +1,11 @@
++package com.ho.account.auth.core.application.port.out;
++
++import java.time.LocalDateTime;
++
++/** Persists the actor and owner of a successful PAT lifecycle change. */
++public interface PatLifecycleEventPort {
++
++    void recordCreated(String actorUsername, String tokenId, String ownerUsername, LocalDateTime occurredAt);
++
++    void recordRevoked(String actorUsername, String tokenId, String ownerUsername, LocalDateTime occurredAt);
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PersonalAccessTokenPort.java b/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PersonalAccessTokenPort.java
+index 2da4d98c6bafb9a1db485a38279e0845bbe4b1ef..ceefe85ea1cd494e505f39cdd9a8ff61e4bbb915 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PersonalAccessTokenPort.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/port/out/PersonalAccessTokenPort.java
+@@ -52,6 +52,12 @@ public interface PersonalAccessTokenPort {
+      */
+     Optional<PersonalAccessToken> findById(String id);
+ 
++    /**
++     * Atomically changes an ACTIVE PAT to REVOKED. Returns true only for the transaction that
++     * changed the row, so concurrent revocations produce one lifecycle event.
++     */
++    boolean markRevokedIfActive(String tokenId);
++
+     /**
+      * 해시값(tokenHash)으로 PAT 도메인 객체를 조회합니다.
+      *
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/service/PersonalAccessTokenService.java b/auth/core/src/main/java/com/ho/account/auth/core/application/service/PersonalAccessTokenService.java
+index 133aa44e7c0848d0804f161e2de1ac21d59a177a..87b800bef2c8be56c918539c44ccacaeddc0519d 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/application/service/PersonalAccessTokenService.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/service/PersonalAccessTokenService.java
+@@ -1,7 +1,12 @@
+ package com.ho.account.auth.core.application.service;
+ 
++import com.ho.account.auth.core.application.exception.PatAccessDeniedException;
++import com.ho.account.auth.core.application.model.PatActor;
+ import com.ho.account.auth.core.application.model.PersonalAccessTokenCreateResponse;
+ import com.ho.account.auth.core.application.model.PersonalAccessTokenDto;
++import com.ho.account.auth.core.application.port.in.PersonalAccessTokenUseCase;
++import com.ho.account.auth.core.application.port.out.PatCredentialVerifierPort;
++import com.ho.account.auth.core.application.port.out.PatLifecycleEventPort;
+ import com.ho.account.auth.core.application.port.out.PersonalAccessTokenPort;
+ import com.ho.account.auth.core.domain.model.PersonalAccessToken;
+ import java.nio.charset.StandardCharsets;
+@@ -16,36 +21,23 @@
+ import org.springframework.stereotype.Service;
+ import org.springframework.transaction.annotation.Transactional;
+ 
+-/**
+- * 개인용 액세스 토큰 (PAT) 발급 및 관리를 위한 애플리케이션 서비스.
+- *
+- * <p>🐣 [초보자를 위한 헥사고날 아키텍처 & DIP 리팩토링 설명]
+- *
+- * 기존 구조의 문제점 (헥사고날 아키텍처 및 DIP 위반):
+- * - 기존 서비스 코드는 Infrastructure 계층의 {@code PersonalAccessTokenJpaRepository}와 {@code PersonalAccessTokenJpaEntity}에 직접 의존했습니다.
+- * - 이로 인해 비즈니스 로직 계층(Service)이 특정 DB 기술(JPA/Hibernate)에 강하게 결합되어 계층적격리가 깨지고 순수한 단위 테스트 완성이 어려웠습니다.
+- *
+- * 개선된 구조 (의존관계 역전 원칙 DIP 적용):
+- * 1. Outbound Port 의존:
+- *    - 서비스는 JPA Repository가 아닌 아웃바운드 포트 인터페이스인 {@link PersonalAccessTokenPort}에 의존합니다.
+- * 2. Pure Domain POJO 활용:
+- *    - 서비스는 JPA 엔티티 대신 Pure POJO 도메인 모델인 {@link PersonalAccessToken}을 생성하고 상태를 조작합니다.
+- * 3. 유연성 및 테스트 용이성 확보:
+- *    - 영속성 인프라(JPA Entity / DB)가 변경되더라도 비즈니스 로직 서비스 및 컨트롤러는 아무런 영향을 받지 않습니다.
+- * </p>
+- */
++/** Coordinates PAT lifecycle changes after resolving the actor from a verified credential. */
+ @Service
+ @RequiredArgsConstructor
+-public class PersonalAccessTokenService {
++public class PersonalAccessTokenService implements PersonalAccessTokenUseCase {
+ 
+     private final PersonalAccessTokenPort patPort;
++    private final PatCredentialVerifierPort credentialVerifier;
++    private final PatLifecycleEventPort lifecycleEvents;
+     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
+ 
++    @Override
+     @Transactional
+-    public PersonalAccessTokenCreateResponse createToken(String username, String tokenName, int expireDays) {
++    public PersonalAccessTokenCreateResponse createToken(String authorizationHeader, String tokenName, int expireDays) {
++        PatActor actor = credentialVerifier.verify(authorizationHeader);
+         String id = UUID.randomUUID().toString();
+ 
+-        // 1. 보안 랜덤 32바이트 헥사 문자열 생성 (pat_live_...)
++        // 1. 보안 랜덤 16바이트 헥사 문자열 생성 (pat_live_...)
+         byte[] randomBytes = new byte[16];
+         SECURE_RANDOM.nextBytes(randomBytes);
+         String randomHex = HexFormat.of().formatHex(randomBytes);
+@@ -60,40 +52,68 @@ public PersonalAccessTokenCreateResponse createToken(String username, String tok
+ 
+         // 2. Pure POJO 도메인 객체 생성 및 포트를 통한 저장
+         PersonalAccessToken token = PersonalAccessToken.create(
+-                id, username, tokenName, tokenPrefix, tokenHash, expiresAt, now);
++                id, actor.username(), tokenName, tokenPrefix, tokenHash, expiresAt, now);
+ 
+         patPort.save(token);
++        lifecycleEvents.recordCreated(actor.username(), id, token.getUsername(), now);
+ 
+         return new PersonalAccessTokenCreateResponse(
+-                id, username, tokenName, rawToken, tokenPrefix, "ACTIVE", expiresAt, now);
++                id, actor.username(), tokenName, rawToken, tokenPrefix, "ACTIVE", expiresAt, now);
+     }
+ 
++    @Override
+     @Transactional(readOnly = true)
+-    public List<PersonalAccessTokenDto> getUserTokens(String username) {
+-        return patPort.findByUsername(username).stream()
++    public List<PersonalAccessTokenDto> getUserTokens(String authorizationHeader) {
++        PatActor actor = credentialVerifier.verify(authorizationHeader);
++        return patPort.findByUsername(actor.username()).stream()
+                 .map(this::toDto)
+                 .toList();
+     }
+ 
++    @Override
+     @Transactional(readOnly = true)
+-    public List<PersonalAccessTokenDto> getAllTokensForAdmin() {
++    public List<PersonalAccessTokenDto> getAllTokensForAdmin(String authorizationHeader) {
++        requireAdministrator(credentialVerifier.verify(authorizationHeader));
+         return patPort.findAll().stream()
+                 .map(this::toDto)
+                 .toList();
+     }
+ 
++    @Override
+     @Transactional
+-    public boolean revokeToken(String currentUsername, String tokenId, boolean isAdmin) {
++    public boolean revokeOwnToken(String authorizationHeader, String tokenId) {
++        PatActor actor = credentialVerifier.verify(authorizationHeader);
++        return revokeAuthorizedToken(actor, tokenId, false);
++    }
++
++    @Override
++    @Transactional
++    public boolean revokeTokenForAdmin(String authorizationHeader, String tokenId) {
++        PatActor actor = credentialVerifier.verify(authorizationHeader);
++        requireAdministrator(actor);
++        return revokeAuthorizedToken(actor, tokenId, true);
++    }
++
++    private boolean revokeAuthorizedToken(PatActor actor, String tokenId, boolean administratorRoute) {
+         return patPort.findById(tokenId).map(token -> {
+-            if (isAdmin || token.getUsername().equalsIgnoreCase(currentUsername)) {
+-                token.revoke();
+-                patPort.save(token);
+-                return true;
++            // AuthUser identity keys are case-sensitive; a case variant never owns this PAT.
++            if (!administratorRoute && !token.getUsername().equals(actor.username())) {
++                return false;
+             }
+-            return false;
++            // The conditional write resolves races after this ownership read.
++            if (patPort.markRevokedIfActive(token.getId())) {
++                lifecycleEvents.recordRevoked(actor.username(), token.getId(), token.getUsername(), LocalDateTime.now());
++            }
++            return true;
+         }).orElse(false);
+     }
+ 
++    private void requireAdministrator(PatActor actor) {
++        if (!actor.systemAdmin()) {
++            throw new PatAccessDeniedException();
++        }
++    }
++
+     private PersonalAccessTokenDto toDto(PersonalAccessToken token) {
+         LocalDateTime now = LocalDateTime.now();
+         String status = token.getEffectiveStatus(now);
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventJpaEntity.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventJpaEntity.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..619f7f3f64285a0fcb5fb316da3368b6881f3b02
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventJpaEntity.java
+@@ -0,0 +1,50 @@
++package com.ho.account.auth.core.infrastructure.persistence;
++
++import jakarta.persistence.Column;
++import jakarta.persistence.Entity;
++import jakarta.persistence.Id;
++import jakarta.persistence.Table;
++import java.time.LocalDateTime;
++import java.util.Objects;
++import java.util.UUID;
++
++@Entity
++@Table(name = "auth_pat_lifecycle_events")
++class PatLifecycleEventJpaEntity {
++
++    @Id
++    @Column(name = "event_id", nullable = false, length = 36)
++    private String eventId;
++
++    @Column(name = "token_id", nullable = false, length = 36)
++    private String tokenId;
++
++    @Column(name = "action", nullable = false, length = 16)
++    private String action;
++
++    @Column(name = "actor_username", nullable = false, length = 80)
++    private String actorUsername;
++
++    @Column(name = "owner_username", nullable = false, length = 80)
++    private String ownerUsername;
++
++    @Column(name = "occurred_at", nullable = false)
++    private LocalDateTime occurredAt;
++
++    protected PatLifecycleEventJpaEntity() {
++    }
++
++    PatLifecycleEventJpaEntity(
++            String tokenId,
++            String action,
++            String actorUsername,
++            String ownerUsername,
++            LocalDateTime occurredAt) {
++        this.eventId = UUID.randomUUID().toString();
++        this.tokenId = Objects.requireNonNull(tokenId, "tokenId is required");
++        this.action = Objects.requireNonNull(action, "action is required");
++        this.actorUsername = Objects.requireNonNull(actorUsername, "actorUsername is required");
++        this.ownerUsername = Objects.requireNonNull(ownerUsername, "ownerUsername is required");
++        this.occurredAt = Objects.requireNonNull(occurredAt, "occurredAt is required");
++    }
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventJpaRepository.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventJpaRepository.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..304ab46df48706ed6154832d217514f6aba00aab
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventJpaRepository.java
+@@ -0,0 +1,6 @@
++package com.ho.account.auth.core.infrastructure.persistence;
++
++import org.springframework.data.jpa.repository.JpaRepository;
++
++interface PatLifecycleEventJpaRepository extends JpaRepository<PatLifecycleEventJpaEntity, String> {
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventPersistenceAdapter.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventPersistenceAdapter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..eccc08cc15c079db61a0b3b191c57719151bdc62
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PatLifecycleEventPersistenceAdapter.java
+@@ -0,0 +1,28 @@
++package com.ho.account.auth.core.infrastructure.persistence;
++
++import com.ho.account.auth.core.application.port.out.PatLifecycleEventPort;
++import java.time.LocalDateTime;
++import lombok.RequiredArgsConstructor;
++import org.springframework.stereotype.Component;
++
++/** Saves audit events in the PAT service transaction, so the PAT and event commit together. */
++@Component
++@RequiredArgsConstructor
++public class PatLifecycleEventPersistenceAdapter implements PatLifecycleEventPort {
++
++    private final PatLifecycleEventJpaRepository repository;
++
++    @Override
++    public void recordCreated(
++            String actorUsername, String tokenId, String ownerUsername, LocalDateTime occurredAt) {
++        repository.save(new PatLifecycleEventJpaEntity(
++                tokenId, "CREATED", actorUsername, ownerUsername, occurredAt));
++    }
++
++    @Override
++    public void recordRevoked(
++            String actorUsername, String tokenId, String ownerUsername, LocalDateTime occurredAt) {
++        repository.save(new PatLifecycleEventJpaEntity(
++                tokenId, "REVOKED", actorUsername, ownerUsername, occurredAt));
++    }
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaEntity.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaEntity.java
+index 705c65274efecb06a9e1e17a0160109ec9fbc95e..b93773d36eca6b06adbd1ff80d1a34667778757c 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaEntity.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaEntity.java
+@@ -16,7 +16,7 @@ public class PersonalAccessTokenJpaEntity {
+     @Column(name = "id", length = 36)
+     private String id;
+ 
+-    @Column(name = "username", nullable = false, length = 50)
++    @Column(name = "username", nullable = false, length = 80)
+     private String username;
+ 
+     @Column(name = "token_name", nullable = false, length = 100)
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaRepository.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaRepository.java
+index 3d49b0f9fba213e3e54b1c481131bf76166ce129..cca59cc54f3596f70d188ce4d648c6d6e9434869 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaRepository.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenJpaRepository.java
+@@ -3,9 +3,17 @@
+ import java.util.List;
+ import java.util.Optional;
+ import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.data.jpa.repository.Modifying;
++import org.springframework.data.jpa.repository.Query;
++import org.springframework.data.repository.query.Param;
+ 
+ public interface PersonalAccessTokenJpaRepository extends JpaRepository<PersonalAccessTokenJpaEntity, String> {
+     List<PersonalAccessTokenJpaEntity> findByUsernameOrderByCreatedAtDesc(String username);
+     List<PersonalAccessTokenJpaEntity> findAllByOrderByCreatedAtDesc();
+     Optional<PersonalAccessTokenJpaEntity> findByTokenHash(String tokenHash);
++
++    @Modifying(flushAutomatically = true, clearAutomatically = true)
++    @Query("update PersonalAccessTokenJpaEntity token set token.status = 'REVOKED' "
++            + "where token.id = :tokenId and token.status = 'ACTIVE'")
++    int markRevokedIfActive(@Param("tokenId") String tokenId);
+ }
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapter.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapter.java
+index c4c5f8f9fadfd6e9a071b30015043f936e24fef6..4772be1a16d480fe3967bc33355c5b4bbddb01dd 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapter.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapter.java
+@@ -38,6 +38,12 @@ public PersonalAccessToken save(PersonalAccessToken token) {
+         return savedEntity.toDomain();
+     }
+ 
++    @Override
++    public boolean markRevokedIfActive(String tokenId) {
++        // The conditional update serializes competing revocations at the token row.
++        return repository.markRevokedIfActive(tokenId) == 1;
++    }
++
+     @Override
+     @Transactional(readOnly = true)
+     public List<PersonalAccessToken> findByUsername(String username) {
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JwtPatCredentialVerifier.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JwtPatCredentialVerifier.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e88c54cdf1aa442a0b802c9b89d31f5adb079dcc
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JwtPatCredentialVerifier.java
+@@ -0,0 +1,116 @@
++package com.ho.account.auth.core.infrastructure.security;
++
++import com.ho.account.auth.core.application.exception.PatAuthenticationException;
++import com.ho.account.auth.core.application.model.PatActor;
++import com.ho.account.auth.core.application.port.out.AuthUserQueryPort;
++import com.ho.account.auth.core.application.port.out.PatCredentialVerifierPort;
++import com.ho.account.auth.core.domain.model.AuthUser;
++import com.ho.account.auth.core.infrastructure.config.AuthModuleProperties;
++import io.jsonwebtoken.Claims;
++import io.jsonwebtoken.JwtException;
++import io.jsonwebtoken.Jws;
++import io.jsonwebtoken.Jwts;
++import io.jsonwebtoken.SignatureAlgorithm;
++import io.jsonwebtoken.security.Keys;
++import java.math.BigDecimal;
++import java.nio.charset.StandardCharsets;
++import java.security.Key;
++import java.time.Clock;
++import java.time.Instant;
++import java.util.Date;
++import java.util.List;
++import org.springframework.stereotype.Component;
++
++@Component
++public class JwtPatCredentialVerifier implements PatCredentialVerifierPort {
++
++    private static final String BEARER_PREFIX = "Bearer ";
++
++    private final AuthUserQueryPort users;
++    private final Clock clock;
++    private final Key signingKey;
++    private final String issuer;
++
++    public JwtPatCredentialVerifier(AuthModuleProperties properties, AuthUserQueryPort users, Clock clock) {
++        this.users = users;
++        this.clock = clock;
++        byte[] secretBytes = properties.getJwt().getSecret().getBytes(StandardCharsets.UTF_8);
++        if (secretBytes.length < 32) {
++            throw new IllegalStateException("auth.jwt.secret must be at least 32 bytes for HS256");
++        }
++        this.signingKey = Keys.hmacShaKeyFor(secretBytes);
++        this.issuer = properties.getJwt().getIssuer();
++    }
++
++    @Override
++    public PatActor verify(String authorizationHeader) {
++        if (authorizationHeader == null || !authorizationHeader.startsWith(BEARER_PREFIX)) {
++            throw new PatAuthenticationException();
++        }
++        String credential = authorizationHeader.substring(BEARER_PREFIX.length());
++        if (credential.isBlank() || credential.chars().anyMatch(Character::isWhitespace)) {
++            throw new PatAuthenticationException();
++        }
++
++        Date issuedAt;
++        Date expiresAt;
++        String subject;
++        long roleVersion;
++        try {
++            Jws<Claims> parsed = Jwts.parserBuilder()
++                    .setSigningKey(signingKey)
++                    .requireIssuer(issuer)
++                    .setClock(() -> Date.from(clock.instant()))
++                    .build()
++                    .parseClaimsJws(credential);
++            if (!SignatureAlgorithm.HS256.getValue().equals(parsed.getHeader().getAlgorithm())) {
++                throw new PatAuthenticationException();
++            }
++            Claims claims = parsed.getBody();
++            issuedAt = claims.getIssuedAt();
++            expiresAt = claims.getExpiration();
++            subject = claims.getSubject();
++            roleVersion = roleVersion(claims.get("roleVersion"));
++        } catch (JwtException | IllegalArgumentException | ClassCastException exception) {
++            // Never include a submitted credential or parser detail in a public authentication error.
++            throw new PatAuthenticationException();
++        }
++
++        Instant now = clock.instant();
++        if (subject == null || subject.isBlank()
++                || issuedAt == null || expiresAt == null
++                || issuedAt.toInstant().isAfter(now)
++                || !expiresAt.toInstant().isAfter(now)
++                || !expiresAt.after(issuedAt)
++                || roleVersion < 1) {
++            throw new PatAuthenticationException();
++        }
++
++        AuthUser user = users.findByUsername(subject)
++                .filter(candidate -> candidate.hasUsername(subject))
++                .filter(AuthUser::isActive)
++                .filter(candidate -> !candidate.isLocked())
++                .filter(candidate -> candidate.getRoleVersion() == roleVersion)
++                .orElseThrow(PatAuthenticationException::new);
++        List<String> currentRoles = user.effectiveRolesAt(now);
++        if (currentRoles.isEmpty()) {
++            throw new PatAuthenticationException();
++        }
++
++        // JWT roles can be stale or caller-forged; only current approved AuthUser roles grant admin access.
++        boolean systemAdmin = currentRoles.stream()
++                .anyMatch(role -> role.equals("ROLE_SYSTEM_ADMIN") || role.equals("SYSTEM_ADMIN"));
++        return new PatActor(user.getUsername(), systemAdmin);
++    }
++
++    private long roleVersion(Object claim) {
++        if (!(claim instanceof Number number)) {
++            return -1;
++        }
++        try {
++            return new BigDecimal(number.toString()).longValueExact();
++        } catch (NumberFormatException | ArithmeticException exception) {
++            return -1;
++        }
++    }
++}
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/application/service/PersonalAccessTokenServiceTest.java b/auth/core/src/test/java/com/ho/account/auth/core/application/service/PersonalAccessTokenServiceTest.java
+index 66cffe3b7bdab225623327b140bd86db1fb071fc..c34c8374a56ebd3cfa2ffb8525e2640ad68fde59 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/application/service/PersonalAccessTokenServiceTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/application/service/PersonalAccessTokenServiceTest.java
+@@ -1,118 +1,154 @@
+ package com.ho.account.auth.core.application.service;
+ 
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.Mockito.*;
++
++import com.ho.account.auth.core.application.exception.PatAccessDeniedException;
++import com.ho.account.auth.core.application.exception.PatAuthenticationException;
++import com.ho.account.auth.core.application.model.PatActor;
+ import com.ho.account.auth.core.application.model.PersonalAccessTokenCreateResponse;
+-import com.ho.account.auth.core.application.model.PersonalAccessTokenDto;
++import com.ho.account.auth.core.application.port.out.PatCredentialVerifierPort;
++import com.ho.account.auth.core.application.port.out.PatLifecycleEventPort;
+ import com.ho.account.auth.core.application.port.out.PersonalAccessTokenPort;
+ import com.ho.account.auth.core.domain.model.PersonalAccessToken;
+-import org.junit.jupiter.api.BeforeEach;
+-import org.junit.jupiter.api.DisplayName;
+-import org.junit.jupiter.api.Test;
+-import org.mockito.ArgumentCaptor;
+-
+ import java.time.LocalDateTime;
+ import java.util.List;
+ import java.util.Optional;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
+ 
+-import static org.assertj.core.api.Assertions.assertThat;
+-import static org.mockito.ArgumentMatchers.any;
+-import static org.mockito.Mockito.*;
+-
+-/**
+- * PersonalAccessTokenService 단위 테스트.
+- *
+- * <p>🐣 [초보자를 위한 단위 테스트 설명]
+- * PersonalAccessTokenService가 PersonalAccessTokenPort 인터페이스에 의존하도록 DIP를 적용했기 때문에,
+- * 실제 데이터베이스(JPA) 없이도 Mockito를 이용해 Port를 가짜 객체(Mock)로 대체하여
+- * 초단위의 빠른 단위 테스트(Unit Test)를 작성할 수 있습니다.
+- * </p>
+- */
+ class PersonalAccessTokenServiceTest {
++    private static final String ALICE_BEARER = "Bearer alice-verified";
++    private static final String CASE_BEARER = "Bearer Alice-verified";
++    private static final String BOB_BEARER = "Bearer bob-verified";
++    private static final String ADMIN_BEARER = "Bearer admin-verified";
+ 
+     private PersonalAccessTokenPort patPort;
+-    private PersonalAccessTokenService patService;
++    private PatCredentialVerifierPort verifier;
++    private PatLifecycleEventPort events;
++    private PersonalAccessTokenService service;
+ 
+     @BeforeEach
+     void setUp() {
+         patPort = mock(PersonalAccessTokenPort.class);
+-        patService = new PersonalAccessTokenService(patPort);
++        verifier = mock(PatCredentialVerifierPort.class);
++        events = mock(PatLifecycleEventPort.class);
++        service = new PersonalAccessTokenService(patPort, verifier, events);
++        when(verifier.verify(ALICE_BEARER)).thenReturn(new PatActor("alice", false));
++        when(verifier.verify(CASE_BEARER)).thenReturn(new PatActor("Alice", false));
++        when(verifier.verify(BOB_BEARER)).thenReturn(new PatActor("bob", false));
++        when(verifier.verify(ADMIN_BEARER)).thenReturn(new PatActor("administrator", true));
+     }
+ 
+     @Test
+-    @DisplayName("PAT 생성 시 보안 rawToken이 생성되고, Port를 통해 Pure POJO 도메인 모델이 저장된다.")
+-    void createToken_success() {
+-        // given
+-        when(patPort.save(any(PersonalAccessToken.class))).thenAnswer(invocation -> invocation.getArgument(0));
+-
+-        // when
+-        PersonalAccessTokenCreateResponse response = patService.createToken("user1", "Agent Key", 30);
+-
+-        // then
+-        assertThat(response).isNotNull();
+-        assertThat(response.username()).isEqualTo("user1");
+-        assertThat(response.tokenName()).isEqualTo("Agent Key");
+-        assertThat(response.rawToken()).startsWith("pat_live_");
+-        assertThat(response.status()).isEqualTo("ACTIVE");
+-
+-        ArgumentCaptor<PersonalAccessToken> captor = ArgumentCaptor.forClass(PersonalAccessToken.class);
+-        verify(patPort, times(1)).save(captor.capture());
+-        PersonalAccessToken savedToken = captor.getValue();
+-        assertThat(savedToken.getUsername()).isEqualTo("user1");
+-        assertThat(savedToken.getTokenName()).isEqualTo("Agent Key");
+-        assertThat(savedToken.getStatus()).isEqualTo("ACTIVE");
++    void creationUsesVerifiedCanonicalOwnerAndRecordsActorWithoutRawToken() {
++        when(patPort.save(any(PersonalAccessToken.class))).thenAnswer(call -> call.getArgument(0));
++
++        PersonalAccessTokenCreateResponse created = service.createToken(ALICE_BEARER, "Agent Key", 30);
++
++        ArgumentCaptor<PersonalAccessToken> saved = ArgumentCaptor.forClass(PersonalAccessToken.class);
++        verify(patPort).save(saved.capture());
++        assertThat(created.username()).isEqualTo("alice");
++        assertThat(created.rawToken()).startsWith("pat_live_");
++        assertThat(created.status()).isEqualTo("ACTIVE");
++        assertThat(saved.getValue().getUsername()).isEqualTo("alice");
++        assertThat(saved.getValue().getTokenHash()).doesNotContain(created.rawToken());
++        assertThat(saved.getValue().getTokenPrefix()).doesNotContain(created.rawToken());
++        verify(events).recordCreated(eq("alice"), eq(created.id()), eq("alice"), any(LocalDateTime.class));
++        verify(verifier).verify(ALICE_BEARER);
+     }
+ 
+     @Test
+-    @DisplayName("사용자의 PAT 목록을 조회하면 DTO 목록으로 올바르게 변환된다.")
+-    void getUserTokens_success() {
+-        // given
+-        LocalDateTime now = LocalDateTime.now();
+-        PersonalAccessToken token1 = PersonalAccessToken.create(
+-                "id-1", "user1", "Key 1", "pat_live_123...", "hash1", now.plusDays(10), now);
+-        when(patPort.findByUsername("user1")).thenReturn(List.of(token1));
+-
+-        // when
+-        List<PersonalAccessTokenDto> dtos = patService.getUserTokens("user1");
+-
+-        // then
+-        assertThat(dtos).hasSize(1);
+-        assertThat(dtos.get(0).id()).isEqualTo("id-1");
+-        assertThat(dtos.get(0).username()).isEqualTo("user1");
+-        assertThat(dtos.get(0).status()).isEqualTo("ACTIVE");
++    void userListingUsesOnlyVerifiedPrincipalAndExactOwnerKey() {
++        PersonalAccessToken aliceToken = activeToken("alice");
++        when(patPort.findByUsername("alice")).thenReturn(List.of(aliceToken));
++
++        var listed = service.getUserTokens(ALICE_BEARER);
++
++        assertThat(listed).hasSize(1);
++        assertThat(listed.get(0).id()).isEqualTo(aliceToken.getId());
++        assertThat(listed.get(0).username()).isEqualTo("alice");
++        verify(patPort).findByUsername("alice");
++        verify(patPort, never()).findByUsername("bob");
++        verify(verifier).verify(ALICE_BEARER);
+     }
+ 
+     @Test
+-    @DisplayName("토큰 소유자가 맞으면 revokeToken이 성공하고 status가 REVOKED로 저장된다.")
+-    void revokeToken_byOwner_success() {
+-        // given
+-        LocalDateTime now = LocalDateTime.now();
+-        PersonalAccessToken token = PersonalAccessToken.create(
+-                "id-1", "user1", "Key 1", "pat_live_123...", "hash1", now.plusDays(10), now);
+-        when(patPort.findById("id-1")).thenReturn(Optional.of(token));
++    void ordinaryUserCannotListAllOrForceRevokeEvenWithKnownTokenId() {
++        assertThatThrownBy(() -> service.getAllTokensForAdmin(ALICE_BEARER))
++                .isInstanceOf(PatAccessDeniedException.class);
++        assertThatThrownBy(() -> service.revokeTokenForAdmin(ALICE_BEARER, "id-1"))
++                .isInstanceOf(PatAccessDeniedException.class);
++
++        verify(patPort, never()).findAll();
++        verify(patPort, never()).findById(any());
++        verifyNoInteractions(events);
++    }
++
++    @Test
++    void verifiedAdministratorCanListAndForceRevokeWithActorAttribution() {
++        PersonalAccessToken bobToken = activeToken("bob");
++        when(patPort.findAll()).thenReturn(List.of(bobToken));
++        when(patPort.findById("id-1")).thenReturn(Optional.of(bobToken));
++        when(patPort.markRevokedIfActive("id-1")).thenReturn(true);
+ 
+-        // when
+-        boolean result = patService.revokeToken("user1", "id-1", false);
++        assertThat(service.getAllTokensForAdmin(ADMIN_BEARER)).hasSize(1);
++        assertThat(service.revokeTokenForAdmin(ADMIN_BEARER, "id-1")).isTrue();
+ 
+-        // then
+-        assertThat(result).isTrue();
+-        assertThat(token.getStatus()).isEqualTo("REVOKED");
+-        verify(patPort, times(1)).save(token);
++        verify(patPort).markRevokedIfActive("id-1");
++        verify(events).recordRevoked(eq("administrator"), eq("id-1"), eq("bob"), any(LocalDateTime.class));
+     }
+ 
+     @Test
+-    @DisplayName("다른 사용자의 토큰을 비관리자가 폐기하려 하면 실패한다.")
+-    void revokeToken_byOtherUser_fail() {
+-        // given
+-        LocalDateTime now = LocalDateTime.now();
+-        PersonalAccessToken token = PersonalAccessToken.create(
+-                "id-1", "user1", "Key 1", "pat_live_123...", "hash1", now.plusDays(10), now);
+-        when(patPort.findById("id-1")).thenReturn(Optional.of(token));
++    void nonOwnerIncludingCaseVariantCannotRevokeAndCannotEmitEvent() {
++        PersonalAccessToken aliceToken = activeToken("alice");
++        when(patPort.findById("id-1")).thenReturn(Optional.of(aliceToken));
++
++        assertThat(service.revokeOwnToken(BOB_BEARER, "id-1")).isFalse();
++        assertThat(service.revokeOwnToken(CASE_BEARER, "id-1")).isFalse();
++
++        assertThat(aliceToken.getStatus()).isEqualTo("ACTIVE");
++        verify(patPort, never()).markRevokedIfActive(any());
++        verifyNoInteractions(events);
++    }
+ 
+-        // when
+-        boolean result = patService.revokeToken("otherUser", "id-1", false);
++    @Test
++    void ownerCanRevokeAndRepeatedRevokeDoesNotDuplicateEvent() {
++        PersonalAccessToken aliceToken = activeToken("alice");
++        when(patPort.findById("id-1")).thenReturn(Optional.of(aliceToken));
++        when(patPort.markRevokedIfActive("id-1")).thenReturn(true, false);
++
++        assertThat(service.revokeOwnToken(ALICE_BEARER, "id-1")).isTrue();
++        assertThat(service.revokeOwnToken(ALICE_BEARER, "id-1")).isTrue();
++
++        verify(patPort, times(2)).markRevokedIfActive("id-1");
++        verify(events).recordRevoked(eq("alice"), eq("id-1"), eq("alice"), any(LocalDateTime.class));
++    }
+ 
+-        // then
+-        assertThat(result).isFalse();
+-        assertThat(token.getStatus()).isEqualTo("ACTIVE");
+-        verify(patPort, never()).save(any());
++    @Test
++    void missingOrInvalidCredentialIsRejectedBeforePatStorageAccess() {
++        when(verifier.verify(null)).thenThrow(new PatAuthenticationException());
++
++        assertThatThrownBy(() -> service.createToken(null, "Key", 30))
++                .isInstanceOf(PatAuthenticationException.class);
++        assertThatThrownBy(() -> service.getUserTokens(null))
++                .isInstanceOf(PatAuthenticationException.class);
++        assertThatThrownBy(() -> service.getAllTokensForAdmin(null))
++                .isInstanceOf(PatAuthenticationException.class);
++        assertThatThrownBy(() -> service.revokeOwnToken(null, "id-1"))
++                .isInstanceOf(PatAuthenticationException.class);
++        assertThatThrownBy(() -> service.revokeTokenForAdmin(null, "id-1"))
++                .isInstanceOf(PatAuthenticationException.class);
++        verifyNoInteractions(patPort, events);
++    }
++
++    private PersonalAccessToken activeToken(String username) {
++        LocalDateTime now = LocalDateTime.now();
++        return PersonalAccessToken.create(
++                "id-1", username, "Key", "pat_live_123...", "hash1", now.plusDays(10), now);
+     }
+ }
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapterTest.java b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapterTest.java
+index 44c6e0152b3f2cf3b5ca51c68756a4c71ad0cc6b..08d2d4aba0f71bdac72d0f8e537f530f31cf47c6 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapterTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/PersonalAccessTokenPersistenceAdapterTest.java
+@@ -1,6 +1,15 @@
+ package com.ho.account.auth.core.infrastructure.persistence;
+ 
+ import com.ho.account.auth.core.domain.model.PersonalAccessToken;
++import jakarta.persistence.EntityManager;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.SpringBootConfiguration;
++import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
++import org.springframework.boot.autoconfigure.domain.EntityScan;
++import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
++import org.springframework.context.annotation.Import;
++import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
++import org.springframework.test.context.ContextConfiguration;
+ import org.junit.jupiter.api.BeforeEach;
+ import org.junit.jupiter.api.DisplayName;
+ import org.junit.jupiter.api.Test;
+@@ -92,3 +101,38 @@ void findById_success() {
+         assertThat(result.get().getId()).isEqualTo("id-123");
+     }
+ }
++
++/** Verifies the conditional SQL write against H2 rather than a repository mock. */
++@DataJpaTest(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create-drop"})
++@ContextConfiguration(classes = PersonalAccessTokenConditionalRevokeJpaTest.JpaTestConfiguration.class)
++class PersonalAccessTokenConditionalRevokeJpaTest {
++
++    @Autowired private PersonalAccessTokenPersistenceAdapter adapter;
++    @Autowired private PersonalAccessTokenJpaRepository repository;
++    @Autowired private EntityManager entityManager;
++
++    @Test
++    void activeTokenHasOnlyOneSuccessfulConditionalRevoke() {
++        LocalDateTime now = LocalDateTime.now();
++        repository.saveAndFlush(new PersonalAccessTokenJpaEntity(
++                "conditional-id", "owner", "Key", "pat_live_123...", "conditional-hash",
++                "ACTIVE", now.plusDays(1), now));
++
++        assertThat(adapter.markRevokedIfActive("conditional-id")).isTrue();
++        assertThat(adapter.markRevokedIfActive("conditional-id")).isFalse();
++        assertThat(adapter.markRevokedIfActive("missing-id")).isFalse();
++
++        // A bulk update bypasses the first-level cache; reloading proves persisted state.
++        entityManager.clear();
++        assertThat(repository.findById("conditional-id").orElseThrow().getStatus())
++                .isEqualTo("REVOKED");
++    }
++
++    @SpringBootConfiguration
++    @EnableAutoConfiguration
++    @EnableJpaRepositories(basePackageClasses = PersonalAccessTokenJpaRepository.class)
++    @EntityScan(basePackageClasses = PersonalAccessTokenJpaEntity.class)
++    @Import(PersonalAccessTokenPersistenceAdapter.class)
++    static class JpaTestConfiguration {
++    }
++}

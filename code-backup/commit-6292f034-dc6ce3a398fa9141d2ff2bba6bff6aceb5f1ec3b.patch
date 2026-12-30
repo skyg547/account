@@ -1,0 +1,200 @@
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/JournalEntryService.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/JournalEntryService.java
+index af25ea3c7b4813641657bcdce99f7e32ea5b30a1..f3310fb7d8004535c7f126f31f863ea2f99efe76 100644
+--- a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/JournalEntryService.java
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/JournalEntryService.java
+@@ -94,12 +94,21 @@ public class JournalEntryService implements JournalUseCase {
+     public JournalEntry createJournalEntry(JournalEntry journalEntry) {
+         // 전표 번호 채번 (Simple Implementation)
+         if (journalEntry.getSlipNo() == null) {
++            if (journalEntry.getSlipDate() == null) {
++                // 작성일 누락 시 도메인 불변성 검증으로 빠른 예외 발생
++                journalEntry.validateInvariants();
++            }
+             String datePart = journalEntry.getSlipDate().toString().replace("-", "");
+             String uniquePart = java.util.UUID.randomUUID().toString().substring(0, 4).toUpperCase();
+             journalEntry.setSlipNo("JE-" + datePart + "-" + uniquePart);
+         }
+ 
+-        // 검증 엔진 실행: 차대일치, 마감잠금, 계정유효성 등
++        // ─────────────────────────────────────────────────
++        // [DDD 응집도 및 검증 파이프라인]
++        // Application Service는 도메인 검증 로직을 직접 수행하지 않고,
++        // journalValidationEngine을 통해 Aggregate Root의 validateInvariants() 및
++        // 마감/계정유효성 등 외부 도메인 서브시스템 검증 필터들을 통합 호출합니다.
++        // ─────────────────────────────────────────────────
+         journalValidationEngine.validate(journalEntry);
+ 
+         return journalPersistencePort.save(journalEntry);
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/validator/BalanceValidationFilter.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/validator/BalanceValidationFilter.java
+index 88feb19cf20d2342feddf18850e5647ae47ba4eb..c57854fd893ca3e1488df79b85815215f280458a 100644
+--- a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/validator/BalanceValidationFilter.java
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/validator/BalanceValidationFilter.java
+@@ -6,14 +6,23 @@
+ 
+ /**
+  * [BalanceValidationFilter]
+- * 차대변 합계 일치 여부를 검증합니다.
++ * 전표 불변식(Invariant) 및 차대변 합계 일치 여부를 도메인 엔티티에 위임하여 검증합니다.
++ *
++ * ─────────────────────────────────────────────────
++ * [DDD 및 헥사고날 아키텍처 관점의 교육적 설명]
++ * 이 필터는 Validation Engine의 일원으로서 외부 검증 파이프라인 흐름을 구성하지만,
++ * 차대변 합계 및 필수 필드 검증 등의 비즈니스 규칙을 직접 계산하거나 내장하지 않습니다.
++ * 도메인 응집도(Cohesion)를 유지하기 위해 JournalEntry Aggregate Root의 캡슐화된 
++ * validateInvariants() 단일 호출을 통해 도메인 불변성 검증을 위임(Delegate)합니다.
++ * ─────────────────────────────────────────────────
+  */
+ @Component
+ @Order(10)
+ public class BalanceValidationFilter implements JournalValidationFilter {
++
+     @Override
+     public void validate(JournalEntry journalEntry) {
+-        // 도메인 엔티티의 핵심 로직을 재사용합니다.
+-        journalEntry.validateBalance();
++        // 도메인 엔티티(Aggregate Root)의 캡슐화된 종합 불변식 검증 메서드를 호출합니다.
++        journalEntry.validateInvariants();
+     }
+ }
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEntry.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEntry.java
+index 7d514b9751452b225d87c81d2eab28c2b5f13f86..73bb092f6544b63e230c5758ad0e25ced1dd91b6 100644
+--- a/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEntry.java
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEntry.java
+@@ -247,7 +247,7 @@ public void approve(String approver) {
+         if (this.status != JournalEntryStatus.DRAFT && this.status != JournalEntryStatus.REQUESTED) {
+             throw new IllegalStateException("승인 가능한 상태가 아닙니다. 현재 상태: " + this.status);
+         }
+-        validateBalance(); // 차대변 합계 불일치 시 예외 발생
++        validateInvariants(); // 도메인 불변성(Invariants) 및 차대변 합계 일치 검증
+         this.status = JournalEntryStatus.APPROVED;
+         this.auditUser = approver;
+     }
+@@ -334,19 +334,66 @@ public JournalEntry createReversal(String creator, LocalDate accountingDate, Str
+     }
+ 
+     /**
+-     * 차변/대변 합계 일치 여부를 검증합니다.
++     * 전표 Aggregate Root의 도메인 불변성(Invariant) 및 차대변 균형을 종합 검증합니다.
++     *
++     * 🐣 [초보자를 위한 설명]
++     * 도메인 불변성(Invariant)이란 "시스템 동작 중에 절대로 깨져서는 안 되는 비즈니스 핵심 규칙"입니다.
++     * 회계 전표에서 가장 중요한 불변식은 다음과 같습니다:
++     * 1. 전표 작성일(slipDate) 및 회계 반영일(accountingDate) 등 필수 헤더 데이터가 존재해야 합니다.
++     * 2. 복식부기(Double-entry bookkeeping) 원칙에 따라 차변 합계(Debit)와 대변 합계(Credit)가 정확히 일치해야 합니다.
++     *
++     * ─────────────────────────────────────────────────
++     * [DDD & 헥사고날 아키텍처 관점의 교육적 설명]
++     * 1. 도메인 응집도(Cohesion)와 캡슐화(Encapsulation):
++     *    검증 로직이 Application Service나 외부 Validator 클래스에 흩어져 있으면 
++     *    도메인 엔티티는 단순한 데이터 껍데기(Anemic Domain Model)로 전락합니다.
++     *    Aggregate Root인 JournalEntry 내부로 비즈니스 규칙과 검증 로직을 일원화하여 High Cohesion을 달성합니다.
++     *
++     * 2. Aggregate Root의 불변성(Invariant) 보장:
++     *    Aggregate Root는 바운디드 컨텍스트 내의 트랜잭션 경계(Consistency Boundary)입니다.
++     *    JournalEntry는 자신과 하위 JournalDetail 엔티티 목록의 상태가 항상 유효함(Valid Invariant State)을 
++     *    스스로 검증할 책임이 있습니다.
++     * ─────────────────────────────────────────────────
++     *
++     * @throws IllegalStateException 도메인 불변식이나 차대변 정합성 검증 실패 시
++     */
++    public void validateInvariants() {
++        validateRequiredHeaderFields();
++        validateBalance();
++    }
++
++    /**
++     * 전표 헤더의 필수 필드가 유효하게 설정되었는지 검증합니다.
++     *
++     * @throws IllegalStateException 필수 헤더 필드가 누락되었을 경우
++     */
++    private void validateRequiredHeaderFields() {
++        if (this.slipDate == null) {
++            throw new IllegalStateException("전표 작성일(slipDate)은 필수입니다.");
++        }
++        if (this.accountingDate == null) {
++            // 회계 반영일 미입력 시 전표 작성일로 기본 설정
++            this.accountingDate = this.slipDate;
++        }
++    }
++
++    /**
++     * 차변/대변 합계 일치 여부 및 상세 라인 불변성을 검증합니다.
+      *
+      * [업무 설명]
+      * 복식부기의 핵심 원칙: 모든 전표는 차변 합계 = 대변 합계여야 합니다.
+      * 이 검증이 통과해야 전표 승인이 가능합니다.
+      *
+      * [예외 발생 조건]
+-     * 1. details가 비어있는 경우 (상세 라인 없음)
+-     * 2. 차변 합계 ≠ 대변 합계인 경우
++     * 1. details가 비어있거나 2개 미만인 경우 (복식부기 라인 부족)
++     * 2. 차변 라인 또는 대변 라인이 하나도 없는 경우
++     * 3. 차변 합계 ≠ 대변 합계인 경우 (거래통화 및 기준통화 모두 체크)
+      *
+      * @throws IllegalStateException 정합성 검증 실패 시
+      */
+     public void validateBalance() {
++        validateRequiredHeaderFields();
++
+         if (details.size() < 2) {
+             throw new IllegalStateException("복식부기 전표는 최소 두 개의 상세 라인이 필요합니다.");
+         }
+diff --git a/journal-ledger/core/src/test/java/com/ho/account/journalledger/domain/journal/domain/JournalEntryAggregateTest.java b/journal-ledger/core/src/test/java/com/ho/account/journalledger/domain/journal/domain/JournalEntryAggregateTest.java
+index 793a7019b6a77e3ec35a62f9f94625e7d68da675..79bc4ceae3109e1de06ebe89a0cd29557d26351b 100644
+--- a/journal-ledger/core/src/test/java/com/ho/account/journalledger/domain/journal/domain/JournalEntryAggregateTest.java
++++ b/journal-ledger/core/src/test/java/com/ho/account/journalledger/domain/journal/domain/JournalEntryAggregateTest.java
+@@ -29,10 +29,11 @@ void ownsJournalDetailsAsAggregateChildren() {
+     @DisplayName("거래통화가 같아도 기준통화 차대가 다르면 승인을 차단한다.")
+     void rejectsBaseCurrencyImbalance() {
+         JournalEntry entry = new JournalEntry();
++        entry.setSlipDate(java.time.LocalDate.now());
+         entry.addDetail(detail(JournalSide.DEBIT, "10100", "100.00", "135000.00"));
+         entry.addDetail(detail(JournalSide.CREDIT, "40100", "100.00", "134999.99"));
+ 
+-        assertThatThrownBy(entry::validateBalance)
++        assertThatThrownBy(entry::validateInvariants)
+                 .isInstanceOf(IllegalStateException.class)
+                 .hasMessageContaining("기준통화");
+     }
+@@ -41,14 +42,40 @@ void rejectsBaseCurrencyImbalance() {
+     @DisplayName("차변 또는 대변 한쪽만 있는 목록은 합계가 우연히 0이어도 전표가 될 수 없다.")
+     void requiresBothAccountingSides() {
+         JournalEntry entry = new JournalEntry();
++        entry.setSlipDate(java.time.LocalDate.now());
+         entry.addDetail(detail(JournalSide.DEBIT, "10100", "10.00", "10.00"));
+         entry.addDetail(detail(JournalSide.DEBIT, "10200", "10.00", "10.00"));
+ 
+-        assertThatThrownBy(entry::validateBalance)
++        assertThatThrownBy(entry::validateInvariants)
+                 .isInstanceOf(IllegalStateException.class)
+                 .hasMessageContaining("차변과 대변");
+     }
+ 
++    @Test
++    @DisplayName("전표 작성일(slipDate)이 누락되면 도메인 불변성 검증 시 예외가 발생한다.")
++    void rejectsMissingSlipDateInvariants() {
++        JournalEntry entry = new JournalEntry();
++        entry.addDetail(detail(JournalSide.DEBIT, "10100", "10.00", "10.00"));
++        entry.addDetail(detail(JournalSide.CREDIT, "40100", "10.00", "10.00"));
++
++        assertThatThrownBy(entry::validateInvariants)
++                .isInstanceOf(IllegalStateException.class)
++                .hasMessageContaining("전표 작성일");
++    }
++
++    @Test
++    @DisplayName("정상적인 헤더 및 차대변 라인이 설정된 전표는 불변성 검증을 통과한다.")
++    void passesValidInvariants() {
++        JournalEntry entry = new JournalEntry();
++        entry.setSlipDate(java.time.LocalDate.now());
++        entry.addDetail(detail(JournalSide.DEBIT, "10100", "10.00", "10.00"));
++        entry.addDetail(detail(JournalSide.CREDIT, "40100", "10.00", "10.00"));
++
++        entry.validateInvariants();
++
++        assertThat(entry.getAccountingDate()).isEqualTo(entry.getSlipDate());
++    }
++
+     private JournalDetail detail(
+             JournalSide side,
+             String accountCode,

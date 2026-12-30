@@ -1,0 +1,508 @@
+diff --git a/auth/build.gradle b/auth/build.gradle
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc2b8b674ac10cff84db812b90bf82e1c9d3c693
+--- /dev/null
++++ b/auth/build.gradle
+@@ -0,0 +1,4 @@
++// The parent auth project has no test sources; run both executable slices for :auth:test.
++tasks.named('test') {
++    dependsOn ':auth:core:test', ':auth:api:test'
++}
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/application/service/AuthService.java b/auth/core/src/main/java/com/ho/account/auth/core/application/service/AuthService.java
+index ad6425b41742af0353d7afa789525faefc3069b8..9261128332734d3cf7d964375f916c04a57c66b5 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/application/service/AuthService.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/application/service/AuthService.java
+@@ -15,7 +15,9 @@
+ import com.ho.account.auth.core.domain.model.AuthUser;
+ import com.ho.account.auth.core.domain.model.RoleAssignment;
+ import java.time.Clock;
++import java.time.Duration;
+ import java.time.Instant;
++import java.time.temporal.ChronoUnit;
+ import java.util.List;
+ import org.springframework.beans.factory.annotation.Autowired;
+ import org.springframework.stereotype.Service;
+@@ -111,7 +113,15 @@ public AuthenticationResult login(LoginCommand command) {
+         verifySecondFactor(command, user.getUsername(), isLdap);
+ 
+         Instant authenticatedAt = clock.instant();
+-        List<RoleAssignment> effectiveAssignments = user.effectiveRoleAssignmentsAt(authenticatedAt);
++        // A grant ending before one representable JWT second remains cannot be put into a
++        // usable signed snapshot. Keep longer-lived grants (such as USER) available instead.
++        List<RoleAssignment> effectiveAssignments = user.effectiveRoleAssignmentsAt(authenticatedAt).stream()
++                .filter(assignment -> assignment.validTo() == null
++                        || Duration.between(
++                                        authenticatedAt,
++                                        assignment.validTo().truncatedTo(ChronoUnit.SECONDS))
++                                .getSeconds() >= 1)
++                .toList();
+         if (effectiveAssignments.isEmpty()) {
+             loginAttemptPort.recordFailure(username, "NO_EFFECTIVE_ROLE");
+             throw new UserAccessDeniedException("User has no approved effective roles");
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
+index cf3c6eb94767ec32f75b15ab05fa2ced8627d8de..81c900d7c12272e4c22da9aef7d6173915ca680a 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
+@@ -51,6 +51,11 @@ public void validateFailClosedPolicy() {
+             throw new IllegalStateException(
+                     "Fail-Closed Security Violation: 'auth.jwt.secret' must be at least 32 UTF-8 bytes for secure HS256 signing.");
+         }
++        // A one-second configured TTL can round down to less than one usable JWT second.
++        if (jwt.getExpirationSeconds() < 2) {
++            throw new IllegalStateException(
++                    "Fail-Closed Security Violation: 'auth.jwt.expiration-seconds' must be at least 2.");
++        }
+         if (internalApi.getToken() == null || internalApi.getToken().isBlank()) {
+             throw new IllegalStateException(
+                     "Fail-Closed Security Violation: 'auth.internal-api.token' must be provided via AUTH_INTERNAL_API_TOKEN environment variable.");
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuer.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuer.java
+index c98e1116de837bcb0aa74cf51ff66e6c1b71d5a0..136fe29361cd603b153734c4d9c37a11ed12fe07 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuer.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuer.java
+@@ -8,10 +8,13 @@
+ import io.jsonwebtoken.security.Keys;
+ import java.nio.charset.StandardCharsets;
+ import java.security.Key;
++import java.time.Duration;
+ import java.time.Instant;
++import java.time.temporal.ChronoUnit;
+ import java.util.Date;
+ import java.util.List;
+ import java.util.Map;
++import java.util.Objects;
+ import org.springframework.stereotype.Component;
+ 
+ @Component
+@@ -34,9 +37,23 @@ public IssuedToken issue(TokenSubject subject, Instant issuedAt) {
+         if (issuedAt == null) {
+             throw new IllegalArgumentException("issuedAt is required.");
+         }
+-        long expirationSeconds = properties.getJwt().getExpirationSeconds();
+-        Instant expiresAt = issuedAt.plusSeconds(expirationSeconds);
+         List<RoleAssignment> assignments = subject.effectiveRoleAssignments();
++        Instant configuredExpiry = issuedAt.plusSeconds(properties.getJwt().getExpirationSeconds());
++        // JWT roles are a fixed snapshot. End the whole token when any included grant expires,
++        // even if a permanent basic role keeps roleVersion validation positive.
++        Instant expiresAt = assignments.stream()
++                .map(RoleAssignment::validTo)
++                .filter(Objects::nonNull)
++                .filter(validTo -> validTo.isBefore(configuredExpiry))
++                .min(Instant::compareTo)
++                .orElse(configuredExpiry)
++                .truncatedTo(ChronoUnit.SECONDS);
++        // JJWT serializes NumericDate to seconds; a sub-second boundary must round down,
++        // never up into an authorization interval that has already ended.
++        long expiresInSeconds = Duration.between(issuedAt, expiresAt).getSeconds();
++        if (expiresInSeconds < 1) {
++            throw new IllegalStateException("No issuable JWT lifetime remains for the role snapshot");
++        }
+         List<String> roles = assignments.stream()
+                 .map(RoleAssignment::roleCode)
+                 .distinct()
+@@ -60,6 +77,6 @@ public IssuedToken issue(TokenSubject subject, Instant issuedAt) {
+         }
+ 
+         String token = builder.signWith(signingKey, SignatureAlgorithm.HS256).compact();
+-        return new IssuedToken(token, expirationSeconds);
++        return new IssuedToken(token, expiresInSeconds);
+     }
+ }
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java b/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java
+index c62f4e6762dc07dcd11913b027cee85b76a7366b..a61c05439859aa05933e16db26fc664a4cecf334 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java
+@@ -19,10 +19,18 @@
+ import com.ho.account.auth.core.domain.model.RoleAssignment;
+ import com.ho.account.auth.core.infrastructure.config.AuthModuleProperties;
+ import com.ho.account.auth.core.infrastructure.security.InMemoryLoginAttemptAdapter;
++import com.ho.account.auth.core.infrastructure.security.JwtTokenIssuer;
++import io.jsonwebtoken.Claims;
++import io.jsonwebtoken.ExpiredJwtException;
++import io.jsonwebtoken.Jwts;
++import io.jsonwebtoken.security.Keys;
++import java.nio.charset.StandardCharsets;
+ import java.time.Clock;
+ import java.time.Instant;
++import java.time.ZoneId;
+ import java.time.ZoneOffset;
+ import java.util.ArrayList;
++import java.util.Date;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
+@@ -72,6 +80,125 @@ void normalLoginWithoutOtpUsesOneInternalRoleSnapshot() {
+         assertThat(attempts.failures).isEmpty();
+     }
+ 
++    @Test
++    void reloginUsesNewlyEffectiveRolesAfterTemporaryAdminGrantEnds() {
++        Instant adminExpiry = AUTHENTICATED_AT.plusSeconds(120);
++        Instant auditorStart = AUTHENTICATED_AT.plusSeconds(180);
++        AuthUser user = new AuthUser("admin", "stored", "FIN", true, false, List.of(
++                RoleAssignment.approved("ROLE_USER"),
++                new RoleAssignment("ROLE_ADMIN", "FIN", null, adminExpiry, true),
++                new RoleAssignment("ROLE_AUDITOR", "FIN", auditorStart, null, true)), 7L);
++        MutableClock clock = new MutableClock(AUTHENTICATED_AT);
++        AuthModuleProperties properties = new AuthModuleProperties();
++        properties.getJwt().setSecret("test-secret-key-that-is-at-least-32-bytes-long!");
++        properties.getJwt().setIssuer("auth-test");
++        properties.getJwt().setExpirationSeconds(600L);
++        AuthService service = new AuthService(
++                users(Map.of("admin", user)), code -> true, validPasswordVerifier(), noOtp(),
++                rejectingSso(), new JwtTokenIssuer(properties), new RecordingLoginAttemptPort(), clock);
++
++        AuthenticationResult first = service.login(normal("admin", null));
++        assertThat(first.roles()).containsExactly("ROLE_USER", "ROLE_ADMIN");
++        assertThat(first.expiresInSeconds()).isEqualTo(120L);
++        assertThat(service.validateTokenVersion("admin", 7L)).isTrue();
++
++        clock.set(adminExpiry);
++        // USER keeps version validation true; Gateway still needs a strict expiry check to fence ADMIN.
++        assertThat(service.validateTokenVersion("admin", 7L)).isTrue();
++        assertThatThrownBy(() -> parseRoles(first.accessToken(), properties, adminExpiry.plusSeconds(1)))
++                .isInstanceOf(ExpiredJwtException.class);
++        AuthenticationResult second = service.login(normal("admin", null));
++        assertThat(second.roles()).containsExactly("ROLE_USER");
++        assertThat(second.roleVersion()).isEqualTo(7L);
++        assertThat(second.expiresInSeconds()).isEqualTo(600L);
++
++        clock.set(auditorStart);
++        assertThat(parseRoles(second.accessToken(), properties, clock.instant()))
++                .containsExactly("ROLE_USER");
++        AuthenticationResult third = service.login(normal("admin", null));
++        assertThat(third.roles()).containsExactly("ROLE_USER", "ROLE_AUDITOR");
++        assertThat(third.roleVersion()).isEqualTo(7L);
++        assertThat(parseRoles(third.accessToken(), properties, clock.instant()))
++                .containsExactly("ROLE_USER", "ROLE_AUDITOR");
++    }
++
++    @ParameterizedTest
++    @ValueSource(longs = {750L, 1000L})
++    @SuppressWarnings("unchecked")
++    void loginOmitsAdminWhenItsRemainingGrantCannotProducePositiveJwtLifetime(long expiryMillis) {
++        Instant issuedAt = AUTHENTICATED_AT.plusMillis(500);
++        RoleAssignment admin = new RoleAssignment(
++                "ROLE_ADMIN", "FIN", null, AUTHENTICATED_AT.plusMillis(expiryMillis), true);
++        AuthModuleProperties properties = jwtProperties();
++        RecordingLoginAttemptPort attempts = new RecordingLoginAttemptPort();
++        AuthService service = jwtBackedServiceAt(
++                List.of(RoleAssignment.approved("ROLE_USER"), admin), issuedAt, properties, attempts);
++
++        AuthenticationResult result = service.login(normal("admin", null));
++
++        assertThat(result.roles()).containsExactly("ROLE_USER");
++        assertThat(result.expiresInSeconds()).isPositive();
++        Claims claims = parseClaims(result.accessToken(), properties, issuedAt);
++        assertThat(claims.get("roles", List.class)).containsExactly("ROLE_USER");
++        assertThat(claims.get("roleAssignments", List.class))
++                .containsExactly(Map.of("roleCode", "ROLE_USER", "dataScope", "GLOBAL"));
++        assertThat(attempts.successes).containsExactly("admin");
++        assertThat(attempts.failures).isEmpty();
++    }
++
++    @ParameterizedTest
++    @ValueSource(longs = {750L, 1000L})
++    void loginDeniesWhenOnlyAdminGrantHasNoIssuableJwtLifetime(long expiryMillis) {
++        Instant issuedAt = AUTHENTICATED_AT.plusMillis(500);
++        RoleAssignment admin = new RoleAssignment(
++                "ROLE_ADMIN", "FIN", null, AUTHENTICATED_AT.plusMillis(expiryMillis), true);
++        RecordingLoginAttemptPort attempts = new RecordingLoginAttemptPort();
++        AuthService service = jwtBackedServiceAt(
++                List.of(admin), issuedAt, jwtProperties(), attempts);
++
++        assertThatThrownBy(() -> service.login(normal("admin", null)))
++                .isInstanceOf(UserAccessDeniedException.class)
++                .hasMessageContaining("no approved effective roles");
++        assertThat(attempts.failures).containsExactly("admin:NO_EFFECTIVE_ROLE");
++        assertThat(attempts.successes).isEmpty();
++    }
++
++    private AuthService jwtBackedServiceAt(
++            List<RoleAssignment> assignments,
++            Instant issuedAt,
++            AuthModuleProperties properties,
++            RecordingLoginAttemptPort attempts) {
++        AuthUser user = new AuthUser("admin", "stored", "FIN", true, false, assignments, 7L);
++        return new AuthService(
++                users(Map.of("admin", user)), code -> true, validPasswordVerifier(), noOtp(),
++                rejectingSso(), new JwtTokenIssuer(properties), attempts,
++                Clock.fixed(issuedAt, ZoneOffset.UTC));
++    }
++
++    private AuthModuleProperties jwtProperties() {
++        AuthModuleProperties properties = new AuthModuleProperties();
++        properties.getJwt().setSecret("test-secret-key-that-is-at-least-32-bytes-long!");
++        properties.getJwt().setIssuer("auth-test");
++        properties.getJwt().setExpirationSeconds(600L);
++        return properties;
++    }
++
++    @SuppressWarnings("unchecked")
++    private List<String> parseRoles(String token, AuthModuleProperties properties, Instant parsedAt) {
++        return parseClaims(token, properties, parsedAt).get("roles", List.class);
++    }
++
++    private Claims parseClaims(String token, AuthModuleProperties properties, Instant parsedAt) {
++        return Jwts.parserBuilder()
++                .setClock(() -> Date.from(parsedAt))
++                .setAllowedClockSkewSeconds(0)
++                .setSigningKey(Keys.hmacShaKeyFor(
++                        properties.getJwt().getSecret().getBytes(StandardCharsets.UTF_8)))
++                .build()
++                .parseClaimsJws(token)
++                .getBody();
++    }
++
+     @Test
+     void normalUserRequiringOtpSucceedsWithValidCode() {
+         RecordingOtpPort otp = new RecordingOtpPort(true, validOtp);
+@@ -469,4 +596,31 @@ private String lastFailureReason() {
+             return failure.substring(failure.indexOf(':') + 1);
+         }
+     }
++
++    private static final class MutableClock extends Clock {
++        private Instant now;
++
++        private MutableClock(Instant initial) {
++            now = initial;
++        }
++
++        private void set(Instant next) {
++            now = next;
++        }
++
++        @Override
++        public ZoneId getZone() {
++            return ZoneOffset.UTC;
++        }
++
++        @Override
++        public Clock withZone(ZoneId zone) {
++            return Clock.fixed(now, zone);
++        }
++
++        @Override
++        public Instant instant() {
++            return now;
++        }
++    }
+ }
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/domain/model/RoleAssignmentTest.java b/auth/core/src/test/java/com/ho/account/auth/core/domain/model/RoleAssignmentTest.java
+index e67547e62c83a01bbb69fac0d87ab84ba31cc17d..d958a2a1559d63d123b5c762f7d9bda75b61e8e6 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/domain/model/RoleAssignmentTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/domain/model/RoleAssignmentTest.java
+@@ -4,6 +4,7 @@
+ import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ 
+ import java.time.Instant;
++import java.util.List;
+ import org.junit.jupiter.api.Test;
+ 
+ class RoleAssignmentTest {
+@@ -25,6 +26,23 @@ void effectivePeriodIncludesStartAndExcludesEnd() {
+         assertThat(assignment.isEffectiveAt(END)).isFalse();
+     }
+ 
++    @Test
++    void userSnapshotExcludesExpiredAdminAndIncludesNewGrantAtSharedBoundary() {
++        RoleAssignment user = RoleAssignment.approved("ROLE_USER");
++        RoleAssignment admin = new RoleAssignment("ROLE_ADMIN", "FIN", START, END, true);
++        RoleAssignment auditor = new RoleAssignment("ROLE_AUDITOR", "FIN", END, null, true);
++        AuthUser authUser = new AuthUser(
++                "admin", "stored", "FIN", true, false, List.of(user, admin, auditor), 7L);
++
++        assertThat(authUser.effectiveRolesAt(END.minusNanos(1)))
++                .containsExactly("ROLE_USER", "ROLE_ADMIN");
++        assertThat(authUser.effectiveRolesAt(END))
++                .containsExactly("ROLE_USER", "ROLE_AUDITOR");
++        assertThat(authUser.effectiveRolesAt(END.plusSeconds(1)))
++                .containsExactly("ROLE_USER", "ROLE_AUDITOR");
++        assertThat(authUser.getRoleVersion()).isEqualTo(7L);
++    }
++
+     @Test
+     void rejectsEmptyOrReversedEffectivePeriod() {
+         assertThatThrownBy(() -> new RoleAssignment(
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/config/AuthModulePropertiesTest.java b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/config/AuthModulePropertiesTest.java
+index 21d06be48ad15888543fbe867b281e3df96cc552..1f8063d8cf87d752ea4bcf77e1b3bfc37ec6112a 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/config/AuthModulePropertiesTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/config/AuthModulePropertiesTest.java
+@@ -12,6 +12,8 @@
+ import java.util.UUID;
+ import org.junit.jupiter.api.DisplayName;
+ import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.ValueSource;
+ 
+ class AuthModulePropertiesTest {
+ 
+@@ -26,6 +28,27 @@ void acceptsValidConfiguredUser() {
+         properties.validateFailClosedPolicy();
+     }
+ 
++    @ParameterizedTest
++    @ValueSource(longs = {-17L, 0L, 1L})
++    void rejectsJwtTtlBelowTwoSecondsWithoutEchoingConfiguredValue(long expirationSeconds) {
++        AuthModuleProperties properties = validProperties();
++        properties.getJwt().setExpirationSeconds(expirationSeconds);
++
++        // A one-second TTL can lose its entire usable lifetime when a fractional issue time is serialized.
++        assertThatThrownBy(properties::validateFailClosedPolicy)
++                .isInstanceOf(IllegalStateException.class)
++                .hasMessageContaining("auth.jwt.expiration-seconds")
++                .hasMessageNotContaining(Long.toString(expirationSeconds));
++    }
++
++    @Test
++    void acceptsMinimumTwoSecondJwtTtl() {
++        AuthModuleProperties properties = validProperties();
++        properties.getJwt().setExpirationSeconds(2L);
++
++        assertThatCode(properties::validateFailClosedPolicy).doesNotThrowAnyException();
++    }
++
+     @Test
+     @DisplayName("configured user 목록의 null 항목을 index 경로와 함께 거부한다")
+     void rejectsNullListEntry() {
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuerTest.java b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuerTest.java
+index 9e0903b7ce79ce257877381198087c0036f42338..8fda7fd8454cdca0a28417b1e10f13a6792c872f 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuerTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JwtTokenIssuerTest.java
+@@ -1,15 +1,18 @@
+ package com.ho.account.auth.core.infrastructure.security;
+ 
+ import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
+ 
+ import com.ho.account.auth.core.application.port.out.TokenIssuerPort;
+ import com.ho.account.auth.core.domain.model.RoleAssignment;
+ import com.ho.account.auth.core.infrastructure.config.AuthModuleProperties;
+ import io.jsonwebtoken.Claims;
++import io.jsonwebtoken.ExpiredJwtException;
+ import io.jsonwebtoken.Jwts;
+ import io.jsonwebtoken.security.Keys;
+ import java.nio.charset.StandardCharsets;
+ import java.time.Instant;
++import java.time.temporal.ChronoUnit;
+ import java.util.Date;
+ import java.util.List;
+ import java.util.Map;
+@@ -17,6 +20,8 @@
+ 
+ class JwtTokenIssuerTest {
+ 
++    private static final Instant ISSUED_AT = Instant.parse("2026-07-14T00:00:00Z");
++
+     @Test
+     @SuppressWarnings("unchecked")
+     void issuesClaimsFromProvidedRoleSnapshotAndIssuedAt() {
+@@ -52,4 +57,108 @@ void issuesClaimsFromProvidedRoleSnapshotAndIssuedAt() {
+                 .containsExactly(Map.of("roleCode", "ROLE_ADMIN", "dataScope", "FIN"));
+         assertThat(issued.expiresInSeconds()).isEqualTo(600L);
+     }
++
++    @Test
++    @SuppressWarnings("unchecked")
++    void capsPermanentAndTemporaryRoleTokenAtEarliestIncludedExpiry() {
++        AuthModuleProperties properties = properties();
++        JwtTokenIssuer issuer = new JwtTokenIssuer(properties);
++        Instant adminExpiry = ISSUED_AT.plusSeconds(120);
++        TokenIssuerPort.TokenSubject subject = new TokenIssuerPort.TokenSubject(
++                "admin", "FIN", List.of(
++                        RoleAssignment.approved("ROLE_USER"),
++                        new RoleAssignment("ROLE_ADMIN", "FIN", null, adminExpiry, true),
++                        new RoleAssignment("ROLE_REVIEWER", "FIN", null, ISSUED_AT.plusSeconds(240), true)),
++                7L);
++
++        TokenIssuerPort.IssuedToken issued = issuer.issue(subject, ISSUED_AT);
++
++        // A surviving USER role must not extend a token that still carries ADMIN.
++        assertThat(issued.expiresInSeconds()).isEqualTo(120L);
++        Claims beforeExpiry = parse(issued.token(), properties, adminExpiry.minusSeconds(1));
++        assertThat(beforeExpiry.getExpiration()).isEqualTo(Date.from(adminExpiry));
++        assertThat(beforeExpiry.get("roles", List.class))
++                .containsExactly("ROLE_USER", "ROLE_ADMIN", "ROLE_REVIEWER");
++        // JJWT accepts equality with exp even with zero skew; Gateway still needs a strict boundary check.
++        assertThat(parse(issued.token(), properties, adminExpiry).getExpiration())
++                .isEqualTo(Date.from(adminExpiry));
++        assertThatThrownBy(() -> parse(issued.token(), properties, adminExpiry.plusSeconds(1)))
++                .isInstanceOf(ExpiredJwtException.class);
++    }
++
++    @Test
++    void keepsConfiguredTtlWhenAllIncludedGrantsOutliveIt() {
++        AuthModuleProperties properties = properties();
++        JwtTokenIssuer issuer = new JwtTokenIssuer(properties);
++        TokenIssuerPort.TokenSubject subject = new TokenIssuerPort.TokenSubject(
++                "admin", "FIN", List.of(
++                        RoleAssignment.approved("ROLE_USER"),
++                        new RoleAssignment("ROLE_ADMIN", "FIN", null, ISSUED_AT.plusSeconds(900), true)),
++                7L);
++
++        TokenIssuerPort.IssuedToken issued = issuer.issue(subject, ISSUED_AT);
++
++        assertThat(issued.expiresInSeconds()).isEqualTo(600L);
++        assertThat(parse(issued.token(), properties, ISSUED_AT.plusSeconds(599)).getExpiration())
++                .isEqualTo(Date.from(ISSUED_AT.plusSeconds(600)));
++        assertThatThrownBy(() -> parse(issued.token(), properties, ISSUED_AT.plusSeconds(601)))
++                .isInstanceOf(ExpiredJwtException.class);
++    }
++
++    @Test
++    void roundsSubsecondGrantExpiryDownToSignedJwtSecond() {
++        AuthModuleProperties properties = properties();
++        JwtTokenIssuer issuer = new JwtTokenIssuer(properties);
++        Instant issuedAt = ISSUED_AT.plusMillis(250);
++        Instant grantExpiry = ISSUED_AT.plusSeconds(10).plusMillis(750);
++        TokenIssuerPort.TokenSubject subject = new TokenIssuerPort.TokenSubject(
++                "admin", "FIN", List.of(
++                        RoleAssignment.approved("ROLE_USER"),
++                        new RoleAssignment("ROLE_ADMIN", "FIN", null, grantExpiry, true)),
++                7L);
++
++        TokenIssuerPort.IssuedToken issued = issuer.issue(subject, issuedAt);
++
++        // JJWT signs NumericDate to whole seconds; the response must not promise more usable time.
++        assertThat(issued.expiresInSeconds()).isEqualTo(9L);
++        assertThat(parse(issued.token(), properties, ISSUED_AT.plusSeconds(9)).getExpiration())
++                .isEqualTo(Date.from(grantExpiry.truncatedTo(ChronoUnit.SECONDS)));
++        assertThatThrownBy(() -> parse(issued.token(), properties, grantExpiry))
++                .isInstanceOf(ExpiredJwtException.class);
++    }
++
++    @Test
++    void refusesTokenWhoseNextSecondExpiryWouldReportZeroLifetime() {
++        AuthModuleProperties properties = properties();
++        JwtTokenIssuer issuer = new JwtTokenIssuer(properties);
++        Instant issuedAt = ISSUED_AT.plusMillis(500);
++        TokenIssuerPort.TokenSubject subject = new TokenIssuerPort.TokenSubject(
++                "admin", "FIN", List.of(
++                        new RoleAssignment("ROLE_ADMIN", "FIN", null, ISSUED_AT.plusSeconds(1), true)),
++                7L);
++
++        // exp is one signed second later, but less than one real second remains at issuance.
++        assertThatThrownBy(() -> issuer.issue(subject, issuedAt))
++                .isInstanceOf(IllegalStateException.class)
++                .hasMessageContaining("No issuable JWT lifetime");
++    }
++
++    private AuthModuleProperties properties() {
++        AuthModuleProperties properties = new AuthModuleProperties();
++        properties.getJwt().setSecret("test-secret-key-that-is-at-least-32-bytes-long!");
++        properties.getJwt().setIssuer("auth-test");
++        properties.getJwt().setExpirationSeconds(600L);
++        return properties;
++    }
++
++    private Claims parse(String token, AuthModuleProperties properties, Instant parsedAt) {
++        return Jwts.parserBuilder()
++                .setClock(() -> Date.from(parsedAt))
++                .setAllowedClockSkewSeconds(0)
++                .setSigningKey(Keys.hmacShaKeyFor(
++                        properties.getJwt().getSecret().getBytes(StandardCharsets.UTF_8)))
++                .build()
++                .parseClaimsJws(token)
++                .getBody();
++    }
+ }

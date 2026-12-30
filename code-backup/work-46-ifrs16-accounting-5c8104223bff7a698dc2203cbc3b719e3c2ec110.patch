@@ -1,0 +1,4525 @@
+diff --git a/asset-lease/api/build.gradle b/asset-lease/api/build.gradle
+index 2d2c475e4a469d5784d5221212fc1dd7316c55f9..184f24ec0fcd4a8d75939cd14c2f99dc4e308604 100644
+--- a/asset-lease/api/build.gradle
++++ b/asset-lease/api/build.gradle
+@@ -16,24 +16,15 @@ dependencyManagement {
+     }
+ }
+ 
+-sourceSets {
+-    main {
+-        resources {
+-            srcDirs += ["${projectDir}/../src/main/resources"]
+-        }
+-    }
+-}
+-
+ dependencies {
+     implementation project(':asset-lease:core')
+-    implementation project(':master-data:core')
+ 
+     implementation 'org.springframework.boot:spring-boot-starter-web'
+     implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+     implementation 'org.springframework.boot:spring-boot-starter-validation'
++    implementation 'org.springframework.boot:spring-boot-starter-oauth2-resource-server'
+     implementation 'org.springframework.kafka:spring-kafka'
+     implementation 'org.springframework.cloud:spring-cloud-starter-netflix-eureka-client'
+-    implementation 'org.springframework.cloud:spring-cloud-starter-openfeign'
+     implementation 'org.springframework.cloud:spring-cloud-starter-config'
+     implementation 'com.github.ben-manes.caffeine:caffeine'
+ 
+@@ -43,6 +34,7 @@ dependencies {
+     annotationProcessor 'org.projectlombok:lombok'
+ 
+     testImplementation 'org.springframework.boot:spring-boot-starter-test'
++    testImplementation 'org.springframework.security:spring-security-test'
+ }
+ 
+ bootRun {
+diff --git a/asset-lease/api/src/main/java/com/ho/account/asset/api/AssetLeaseApiApplication.java b/asset-lease/api/src/main/java/com/ho/account/asset/api/AssetLeaseApiApplication.java
+index 8a85e640fc7f8638d693064ee14071141007d6a7..85b4ac76f1fb0bb096f86611041d278c1d375ec5 100644
+--- a/asset-lease/api/src/main/java/com/ho/account/asset/api/AssetLeaseApiApplication.java
++++ b/asset-lease/api/src/main/java/com/ho/account/asset/api/AssetLeaseApiApplication.java
+@@ -4,22 +4,17 @@
+ import org.springframework.boot.autoconfigure.SpringBootApplication;
+ import org.springframework.boot.autoconfigure.domain.EntityScan;
+ import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
+-import org.springframework.cloud.openfeign.EnableFeignClients;
+ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
+ 
+-@SpringBootApplication(scanBasePackages = {
+-        "com.ho.account.asset",
+-        "com.ho.account.masterdata.core"
+-})
++@SpringBootApplication(scanBasePackages = "com.ho.account.asset")
+ @EnableDiscoveryClient
+-@EnableFeignClients(basePackages = "com.ho.account.asset")
+ @EntityScan(basePackages = {
+         "com.ho.account.asset.domain",
+-        "com.ho.account.masterdata.core.domain"
++        "com.ho.account.asset.infrastructure.persistence"
+ })
+ @EnableJpaRepositories(basePackages = {
+         "com.ho.account.asset.repository",
+-        "com.ho.account.masterdata.core.infrastructure.persistence"
++        "com.ho.account.asset.infrastructure.persistence"
+ })
+ public class AssetLeaseApiApplication {
+     public static void main(String[] args) {
+diff --git a/asset-lease/api/src/main/java/com/ho/account/asset/api/security/AssetLeaseApiSecurityConfiguration.java b/asset-lease/api/src/main/java/com/ho/account/asset/api/security/AssetLeaseApiSecurityConfiguration.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..84d75738e4e0f8dffe5b74eeb1be182a65540963
+--- /dev/null
++++ b/asset-lease/api/src/main/java/com/ho/account/asset/api/security/AssetLeaseApiSecurityConfiguration.java
+@@ -0,0 +1,114 @@
++package com.ho.account.asset.api.security;
++
++import java.nio.charset.StandardCharsets;
++import javax.crypto.spec.SecretKeySpec;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.http.HttpMethod;
++import org.springframework.security.config.annotation.web.builders.HttpSecurity;
++import org.springframework.security.config.http.SessionCreationPolicy;
++import org.springframework.security.oauth2.core.DelegatingOAuth2TokenValidator;
++import org.springframework.security.oauth2.jose.jws.MacAlgorithm;
++import org.springframework.security.oauth2.jwt.Jwt;
++import org.springframework.security.oauth2.jwt.JwtClaimValidator;
++import org.springframework.security.oauth2.jwt.JwtDecoder;
++import org.springframework.security.oauth2.jwt.JwtIssuerValidator;
++import org.springframework.security.oauth2.jwt.JwtTimestampValidator;
++import org.springframework.security.oauth2.jwt.NimbusJwtDecoder;
++import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationConverter;
++import org.springframework.security.oauth2.server.resource.authentication.JwtGrantedAuthoritiesConverter;
++import org.springframework.security.oauth2.server.resource.web.authentication.BearerTokenAuthenticationFilter;
++import org.springframework.security.web.SecurityFilterChain;
++
++/**
++ * Revalidates Auth-issued JWTs at the Asset Lease service boundary.
++ *
++ * <p>The API does not trust identity headers supplied by a caller or forwarded
++ * by an intermediary. A signed HS256 token with the expected issuer is required,
++ * and the audited actor always comes from its {@code sub} claim.</p>
++ */
++@Configuration
++public class AssetLeaseApiSecurityConfiguration {
++
++    private static final String[] ASSET_MANAGEMENT_AUTHORITIES = {
++        "ROLE_ASSET_MANAGER",
++        "ROLE_ACCOUNTING_ADMIN",
++        "ROLE_ADMIN"
++    };
++
++    private static final String[] LEASE_ACCOUNTING_AUTHORITIES = {
++        "ROLE_ASSET_MANAGER",
++        "ROLE_LEASE_ACCOUNTANT",
++        "ROLE_ACCOUNTING_ADMIN",
++        "ROLE_ADMIN"
++    };
++
++    @Bean
++    SecurityFilterChain assetLeaseSecurityFilterChain(
++            HttpSecurity http,
++            JwtSubjectRequestHeaderFilter jwtSubjectRequestHeaderFilter) throws Exception {
++        return http
++                .csrf(csrf -> csrf.disable())
++                .sessionManagement(session ->
++                        session.sessionCreationPolicy(SessionCreationPolicy.STATELESS))
++                .authorizeHttpRequests(authorize -> authorize
++                        .requestMatchers(
++                                HttpMethod.POST,
++                                "/api/ifrs16/leases/process-monthly/**",
++                                "/api/ifrs16/leases/remeasure")
++                        .hasAnyAuthority(LEASE_ACCOUNTING_AUTHORITIES)
++                        .requestMatchers(HttpMethod.POST, "/api/fixed-assets/**", "/api/ifrs16/**")
++                        .hasAnyAuthority(ASSET_MANAGEMENT_AUTHORITIES)
++                        .requestMatchers(
++                                HttpMethod.GET,
++                                "/api/fixed-assets/**",
++                                "/api/ifrs16/**")
++                        .authenticated()
++                        .requestMatchers("/api/fixed-assets/**", "/api/ifrs16/**")
++                        .hasAnyAuthority(ASSET_MANAGEMENT_AUTHORITIES)
++                        .anyRequest()
++                        .permitAll())
++                .oauth2ResourceServer(resourceServer -> resourceServer
++                        .jwt(jwt -> jwt.jwtAuthenticationConverter(jwtAuthenticationConverter())))
++                .addFilterAfter(jwtSubjectRequestHeaderFilter, BearerTokenAuthenticationFilter.class)
++                .build();
++    }
++
++    @Bean
++    JwtSubjectRequestHeaderFilter jwtSubjectRequestHeaderFilter() {
++        return new JwtSubjectRequestHeaderFilter();
++    }
++
++    @Bean
++    JwtDecoder assetLeaseJwtDecoder(
++            @Value("${auth.jwt.secret}") String secret,
++            @Value("${auth.jwt.issuer:auth-service}") String issuer) {
++        byte[] secretBytes = secret.getBytes(StandardCharsets.UTF_8);
++        if (secretBytes.length < 32) {
++            throw new IllegalStateException("auth.jwt.secret must be at least 32 bytes for HS256");
++        }
++
++        NimbusJwtDecoder decoder = NimbusJwtDecoder
++                .withSecretKey(new SecretKeySpec(secretBytes, "HmacSHA256"))
++                .macAlgorithm(MacAlgorithm.HS256)
++                .build();
++        decoder.setJwtValidator(new DelegatingOAuth2TokenValidator<Jwt>(
++                new JwtTimestampValidator(),
++                new JwtIssuerValidator(issuer),
++                new JwtClaimValidator<String>(
++                        "sub",
++                        subject -> subject != null && !subject.isBlank())));
++        return decoder;
++    }
++
++    private JwtAuthenticationConverter jwtAuthenticationConverter() {
++        JwtGrantedAuthoritiesConverter roles = new JwtGrantedAuthoritiesConverter();
++        roles.setAuthoritiesClaimName("roles");
++        roles.setAuthorityPrefix("");
++
++        JwtAuthenticationConverter converter = new JwtAuthenticationConverter();
++        converter.setJwtGrantedAuthoritiesConverter(roles);
++        return converter;
++    }
++}
+diff --git a/asset-lease/api/src/main/java/com/ho/account/asset/api/security/JwtSubjectRequestHeaderFilter.java b/asset-lease/api/src/main/java/com/ho/account/asset/api/security/JwtSubjectRequestHeaderFilter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f2b58e78e2a3d42ca2d5badcd1fd74830e68a8e4
+--- /dev/null
++++ b/asset-lease/api/src/main/java/com/ho/account/asset/api/security/JwtSubjectRequestHeaderFilter.java
+@@ -0,0 +1,81 @@
++package com.ho.account.asset.api.security;
++
++import jakarta.servlet.FilterChain;
++import jakarta.servlet.ServletException;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletRequestWrapper;
++import jakarta.servlet.http.HttpServletResponse;
++import java.io.IOException;
++import java.util.ArrayList;
++import java.util.Collections;
++import java.util.Enumeration;
++import java.util.List;
++import org.springframework.security.core.Authentication;
++import org.springframework.security.core.context.SecurityContextHolder;
++import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
++import org.springframework.web.filter.OncePerRequestFilter;
++
++/**
++ * Removes caller-controlled legacy actor headers and, for compatibility with
++ * controllers not yet migrated to {@code @AuthenticationPrincipal}, exposes
++ * only the subject of the JWT already verified by Spring Security.
++ */
++final class JwtSubjectRequestHeaderFilter extends OncePerRequestFilter {
++
++    static final String LEGACY_ACTOR_HEADER = "X-User-ID";
++
++    @Override
++    protected void doFilterInternal(
++            HttpServletRequest request,
++            HttpServletResponse response,
++            FilterChain filterChain) throws ServletException, IOException {
++        Authentication authentication = SecurityContextHolder.getContext().getAuthentication();
++        String verifiedSubject = authentication instanceof JwtAuthenticationToken jwtAuthentication
++                ? jwtAuthentication.getToken().getSubject()
++                : null;
++        filterChain.doFilter(new VerifiedActorRequest(request, verifiedSubject), response);
++    }
++
++    private static final class VerifiedActorRequest extends HttpServletRequestWrapper {
++
++        private final String verifiedSubject;
++
++        private VerifiedActorRequest(HttpServletRequest request, String verifiedSubject) {
++            super(request);
++            this.verifiedSubject = verifiedSubject;
++        }
++
++        @Override
++        public String getHeader(String name) {
++            return LEGACY_ACTOR_HEADER.equalsIgnoreCase(name)
++                    ? verifiedSubject
++                    : super.getHeader(name);
++        }
++
++        @Override
++        public Enumeration<String> getHeaders(String name) {
++            if (LEGACY_ACTOR_HEADER.equalsIgnoreCase(name)) {
++                return verifiedSubject == null
++                        ? Collections.emptyEnumeration()
++                        : Collections.enumeration(List.of(verifiedSubject));
++            }
++            return super.getHeaders(name);
++        }
++
++        @Override
++        public Enumeration<String> getHeaderNames() {
++            List<String> names = new ArrayList<>();
++            Enumeration<String> existingNames = super.getHeaderNames();
++            while (existingNames != null && existingNames.hasMoreElements()) {
++                String name = existingNames.nextElement();
++                if (!LEGACY_ACTOR_HEADER.equalsIgnoreCase(name)) {
++                    names.add(name);
++                }
++            }
++            if (verifiedSubject != null) {
++                names.add(LEGACY_ACTOR_HEADER);
++            }
++            return Collections.enumeration(names);
++        }
++    }
++}
+diff --git a/asset-lease/api/src/main/java/com/ho/account/asset/web/FixedAssetController.java b/asset-lease/api/src/main/java/com/ho/account/asset/web/FixedAssetController.java
+index 264336b238d1465e325f5d2447c566f723dbcf07..5861136b0aa08b083eae7abf177ca7abf5328e3a 100644
+--- a/asset-lease/api/src/main/java/com/ho/account/asset/web/FixedAssetController.java
++++ b/asset-lease/api/src/main/java/com/ho/account/asset/web/FixedAssetController.java
+@@ -8,6 +8,8 @@
+ import lombok.RequiredArgsConstructor;
+ import org.springframework.http.HttpStatus;
+ import org.springframework.http.ResponseEntity;
++import org.springframework.security.core.annotation.AuthenticationPrincipal;
++import org.springframework.security.oauth2.jwt.Jwt;
+ import org.springframework.web.bind.annotation.*;
+ 
+ import java.time.LocalDate;
+@@ -32,7 +34,7 @@ public class FixedAssetController {
+ 
+     @PostMapping
+     public ResponseEntity<FixedAsset> registerFixedAsset(
+-            @RequestHeader("X-User-ID") String actor,
++            @AuthenticationPrincipal Jwt jwt,
+             @Valid @RequestBody FixedAssetRequest request) {
+         FixedAsset fixedAsset = new FixedAsset();
+         fixedAsset.setAssetCode(request.getAssetCode());
+@@ -48,27 +50,27 @@ public ResponseEntity<FixedAsset> registerFixedAsset(
+         fixedAsset.setExpenseAccountCode(request.getExpenseAccountCode());
+         fixedAsset.setDepartmentCode(request.getDepartmentCode());
+ 
+-        FixedAsset registeredAsset = fixedAssetUseCase.registerAsset(fixedAsset, actor);
++        FixedAsset registeredAsset = fixedAssetUseCase.registerAsset(fixedAsset, jwt.getSubject());
+         return new ResponseEntity<>(registeredAsset, HttpStatus.CREATED);
+     }
+ 
+     @PostMapping("/depreciate/{processDate}")
+     public ResponseEntity<String> runMonthlyDepreciation(
+             @PathVariable("processDate") LocalDate processDate,
+-            @RequestHeader("X-User-ID") String actor) {
+-        fixedAssetUseCase.processMonthlyDepreciation(processDate, actor);
++            @AuthenticationPrincipal Jwt jwt) {
++        fixedAssetUseCase.processMonthlyDepreciation(processDate, jwt.getSubject());
+         return ResponseEntity.ok("Monthly depreciation processed for " + processDate);
+     }
+ 
+     @PostMapping("/dispose")
+     public ResponseEntity<FixedAsset> disposeFixedAsset(
+-            @RequestHeader("X-User-ID") String actor,
++            @AuthenticationPrincipal Jwt jwt,
+             @Valid @RequestBody FixedAssetDisposalRequest request) {
+         FixedAsset disposedAsset = fixedAssetUseCase.disposeFixedAsset(
+                 request.getAssetId(),
+                 request.getDisposalDate(),
+                 request.getSalePrice(),
+-                actor
++                jwt.getSubject()
+         );
+         return ResponseEntity.ok(disposedAsset);
+     }
+diff --git a/asset-lease/api/src/test/java/com/ho/account/asset/api/AssetLeaseApiApplicationTest.java b/asset-lease/api/src/test/java/com/ho/account/asset/api/AssetLeaseApiApplicationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..26fd6f8b1eba9feee19174ab86f1ac2c2bec4186
+--- /dev/null
++++ b/asset-lease/api/src/test/java/com/ho/account/asset/api/AssetLeaseApiApplicationTest.java
+@@ -0,0 +1,16 @@
++package com.ho.account.asset.api;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.test.context.ActiveProfiles;
++
++@ActiveProfiles("test")
++@SpringBootTest
++class AssetLeaseApiApplicationTest {
++
++    @Test
++    void contextLoadsWithOnlyAssetLeasePersistenceComposition() {
++        // Context startup proves that Asset Lease no longer requires Master Data
++        // repositories or persistence entities for its scalar reference codes.
++    }
++}
+diff --git a/asset-lease/api/src/test/java/com/ho/account/asset/api/security/AssetLeaseApiSecurityConfigurationTest.java b/asset-lease/api/src/test/java/com/ho/account/asset/api/security/AssetLeaseApiSecurityConfigurationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5e84b30a2889382169856b865f9e38f588748e1d
+--- /dev/null
++++ b/asset-lease/api/src/test/java/com/ho/account/asset/api/security/AssetLeaseApiSecurityConfigurationTest.java
+@@ -0,0 +1,65 @@
++package com.ho.account.asset.api.security;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import com.nimbusds.jose.JWSAlgorithm;
++import com.nimbusds.jose.JWSHeader;
++import com.nimbusds.jose.crypto.MACSigner;
++import com.nimbusds.jwt.JWTClaimsSet;
++import com.nimbusds.jwt.SignedJWT;
++import java.nio.charset.StandardCharsets;
++import java.time.Instant;
++import java.util.Date;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import org.springframework.security.oauth2.jwt.JwtDecoder;
++import org.springframework.security.oauth2.jwt.JwtValidationException;
++
++class AssetLeaseApiSecurityConfigurationTest {
++
++    private static final String SECRET =
++            "asset-lease-api-test-secret-must-be-at-least-32-bytes";
++
++    @Test
++    void decoderAcceptsAuthCompatibleHs256TokenAndRejectsWrongIssuer() throws Exception {
++        JwtDecoder decoder = new AssetLeaseApiSecurityConfiguration()
++                .assetLeaseJwtDecoder(SECRET, "auth-service");
++
++        var valid = decoder.decode(token("auth-service", "asset-manager"));
++        assertThat(valid.getSubject()).isEqualTo("asset-manager");
++        assertThat(valid.getClaimAsStringList("roles"))
++                .containsExactly("ROLE_ASSET_MANAGER");
++
++        assertThatThrownBy(() -> decoder.decode(token("forged-issuer", "asset-manager")))
++                .isInstanceOf(JwtValidationException.class);
++    }
++
++    @Test
++    void decoderRejectsMissingSubjectAndShortSigningSecret() throws Exception {
++        JwtDecoder decoder = new AssetLeaseApiSecurityConfiguration()
++                .assetLeaseJwtDecoder(SECRET, "auth-service");
++
++        assertThatThrownBy(() -> decoder.decode(token("auth-service", null)))
++                .isInstanceOf(JwtValidationException.class);
++        assertThatThrownBy(() -> new AssetLeaseApiSecurityConfiguration()
++                .assetLeaseJwtDecoder("too-short", "auth-service"))
++                .isInstanceOf(IllegalStateException.class)
++                .hasMessageContaining("at least 32 bytes");
++    }
++
++    private String token(String issuer, String subject) throws Exception {
++        Instant now = Instant.now();
++        JWTClaimsSet.Builder claims = new JWTClaimsSet.Builder()
++                .issuer(issuer)
++                .issueTime(Date.from(now))
++                .expirationTime(Date.from(now.plusSeconds(300)))
++                .claim("roles", List.of("ROLE_ASSET_MANAGER"));
++        if (subject != null) {
++            claims.subject(subject);
++        }
++        SignedJWT signedJwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims.build());
++        signedJwt.sign(new MACSigner(SECRET.getBytes(StandardCharsets.UTF_8)));
++        return signedJwt.serialize();
++    }
++}
+diff --git a/asset-lease/api/src/test/java/com/ho/account/asset/api/security/JwtSubjectRequestHeaderFilterTest.java b/asset-lease/api/src/test/java/com/ho/account/asset/api/security/JwtSubjectRequestHeaderFilterTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0ff79c3a54ffb248e924b90be6ffde97dfb68f54
+--- /dev/null
++++ b/asset-lease/api/src/test/java/com/ho/account/asset/api/security/JwtSubjectRequestHeaderFilterTest.java
+@@ -0,0 +1,69 @@
++package com.ho.account.asset.api.security;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import java.time.Instant;
++import java.util.List;
++import java.util.concurrent.atomic.AtomicReference;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.Test;
++import org.springframework.mock.web.MockHttpServletRequest;
++import org.springframework.mock.web.MockHttpServletResponse;
++import org.springframework.security.core.context.SecurityContextHolder;
++import org.springframework.security.oauth2.jwt.Jwt;
++import org.springframework.security.oauth2.server.resource.authentication.JwtAuthenticationToken;
++
++class JwtSubjectRequestHeaderFilterTest {
++
++    @AfterEach
++    void clearSecurityContext() {
++        SecurityContextHolder.clearContext();
++    }
++
++    @Test
++    void replacesCallerActorHeaderWithVerifiedJwtSubject() throws Exception {
++        Instant now = Instant.now();
++        Jwt jwt = Jwt.withTokenValue("signed-token")
++                .header("alg", "HS256")
++                .subject("verified-lease-accountant")
++                .issuedAt(now)
++                .expiresAt(now.plusSeconds(300))
++                .claim("roles", List.of("ROLE_LEASE_ACCOUNTANT"))
++                .build();
++        SecurityContextHolder.getContext()
++                .setAuthentication(new JwtAuthenticationToken(jwt));
++
++        MockHttpServletRequest request = new MockHttpServletRequest();
++        request.addHeader(JwtSubjectRequestHeaderFilter.LEGACY_ACTOR_HEADER, "spoofed-user");
++        AtomicReference<String> forwardedActor = new AtomicReference<>();
++
++        new JwtSubjectRequestHeaderFilter().doFilter(
++                request,
++                new MockHttpServletResponse(),
++                (forwardedRequest, ignored) -> forwardedActor.set(
++                        ((MockHttpServletRequest) request).getHeader(
++                                JwtSubjectRequestHeaderFilter.LEGACY_ACTOR_HEADER)
++                                + "|"
++                                + ((jakarta.servlet.http.HttpServletRequest) forwardedRequest)
++                                        .getHeader(JwtSubjectRequestHeaderFilter.LEGACY_ACTOR_HEADER)));
++
++        assertThat(forwardedActor.get())
++                .isEqualTo("spoofed-user|verified-lease-accountant");
++    }
++
++    @Test
++    void removesCallerActorHeaderWhenNoJwtWasAuthenticated() throws Exception {
++        MockHttpServletRequest request = new MockHttpServletRequest();
++        request.addHeader(JwtSubjectRequestHeaderFilter.LEGACY_ACTOR_HEADER, "spoofed-user");
++        AtomicReference<String> forwardedActor = new AtomicReference<>("not-invoked");
++
++        new JwtSubjectRequestHeaderFilter().doFilter(
++                request,
++                new MockHttpServletResponse(),
++                (forwardedRequest, ignored) -> forwardedActor.set(
++                        ((jakarta.servlet.http.HttpServletRequest) forwardedRequest)
++                                .getHeader(JwtSubjectRequestHeaderFilter.LEGACY_ACTOR_HEADER)));
++
++        assertThat(forwardedActor.get()).isNull();
++    }
++}
+diff --git a/asset-lease/api/src/test/java/com/ho/account/asset/web/FixedAssetControllerSecurityTest.java b/asset-lease/api/src/test/java/com/ho/account/asset/web/FixedAssetControllerSecurityTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a5425c336393b41fa50b5cac1b98fe89b90c886f
+--- /dev/null
++++ b/asset-lease/api/src/test/java/com/ho/account/asset/web/FixedAssetControllerSecurityTest.java
+@@ -0,0 +1,104 @@
++package com.ho.account.asset.web;
++
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.ArgumentMatchers.eq;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++import static org.springframework.security.test.web.servlet.request.SecurityMockMvcRequestPostProcessors.jwt;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import com.ho.account.asset.api.security.AssetLeaseApiSecurityConfiguration;
++import com.ho.account.asset.application.port.in.FixedAssetUseCase;
++import com.ho.account.asset.domain.FixedAsset;
++import java.util.List;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.SpringBootConfiguration;
++import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
++import org.springframework.boot.test.autoconfigure.web.servlet.WebMvcTest;
++import org.springframework.boot.test.mock.mockito.MockBean;
++import org.springframework.context.annotation.Import;
++import org.springframework.http.MediaType;
++import org.springframework.security.core.authority.SimpleGrantedAuthority;
++import org.springframework.test.context.ActiveProfiles;
++import org.springframework.test.context.ContextConfiguration;
++import org.springframework.test.web.servlet.MockMvc;
++
++@ActiveProfiles("test")
++@WebMvcTest(FixedAssetController.class)
++@ContextConfiguration(classes = FixedAssetControllerSecurityTest.TestApplication.class)
++@Import({AssetLeaseApiSecurityConfiguration.class, FixedAssetController.class})
++class FixedAssetControllerSecurityTest {
++
++    @SpringBootConfiguration
++    @EnableAutoConfiguration
++    static class TestApplication {
++    }
++
++    @Autowired
++    private MockMvc mockMvc;
++
++    @MockBean
++    private FixedAssetUseCase fixedAssetUseCase;
++
++    @Test
++    void readRequiresAuthentication() throws Exception {
++        mockMvc.perform(get("/api/fixed-assets"))
++                .andExpect(status().isUnauthorized());
++
++        when(fixedAssetUseCase.findByStatus(null)).thenReturn(List.of());
++        mockMvc.perform(get("/api/fixed-assets")
++                        .with(jwt().jwt(token -> token.subject("reader"))))
++                .andExpect(status().isOk());
++    }
++
++    @Test
++    void mutationRequiresAssetAccountingOrAdminRole() throws Exception {
++        mockMvc.perform(post("/api/fixed-assets")
++                        .with(jwt().jwt(token -> token.subject("reader")))
++                        .contentType(MediaType.APPLICATION_JSON)
++                        .content(validRequest()))
++                .andExpect(status().isForbidden());
++
++        verify(fixedAssetUseCase, never()).registerAsset(any(), any());
++    }
++
++    @Test
++    void mutationUsesJwtSubjectAndIgnoresSpoofedActorHeader() throws Exception {
++        when(fixedAssetUseCase.registerAsset(any(FixedAsset.class), eq("verified-asset-manager")))
++                .thenAnswer(invocation -> invocation.getArgument(0));
++
++        mockMvc.perform(post("/api/fixed-assets")
++                        .header("X-User-ID", "spoofed-user")
++                        .with(jwt()
++                                .jwt(token -> token.subject("verified-asset-manager"))
++                                .authorities(new SimpleGrantedAuthority("ROLE_ASSET_MANAGER")))
++                        .contentType(MediaType.APPLICATION_JSON)
++                        .content(validRequest()))
++                .andExpect(status().isCreated());
++
++        verify(fixedAssetUseCase)
++                .registerAsset(any(FixedAsset.class), eq("verified-asset-manager"));
++    }
++
++    private String validRequest() {
++        return """
++                {
++                  "assetCode": "FA-SEC-001",
++                  "assetName": "Secure asset",
++                  "accountSubjectCode": "12300",
++                  "accumulatedAccountCode": "12399",
++                  "expenseAccountCode": "51500",
++                  "acquisitionDate": "2026-07-01",
++                  "acquisitionCost": 1200000,
++                  "usefulLife": 36,
++                  "depreciationMethod": "STRAIGHT_LINE",
++                  "residualValue": 0,
++                  "departmentCode": "D001"
++                }
++                """;
++    }
++}
+diff --git a/asset-lease/batch/build.gradle b/asset-lease/batch/build.gradle
+index 3bf4fafe40db0fe5ba50371888900298eec42ce8..2720ffd0d5327e139b54934a061d93b9db61ae90 100644
+--- a/asset-lease/batch/build.gradle
++++ b/asset-lease/batch/build.gradle
+@@ -16,24 +16,12 @@ dependencyManagement {
+     }
+ }
+ 
+-sourceSets {
+-    main {
+-        resources {
+-            srcDirs += ["${projectDir}/../src/main/resources"]
+-        }
+-    }
+-}
+-
+ dependencies {
+     implementation project(':asset-lease:core')
+-    implementation project(':master-data:core')
+ 
+     implementation 'org.springframework.boot:spring-boot-starter-batch'
+     implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
+     implementation 'org.springframework.kafka:spring-kafka'
+-    implementation 'org.springframework.cloud:spring-cloud-starter-netflix-eureka-client'
+-    implementation 'org.springframework.cloud:spring-cloud-starter-config'
+-    implementation 'com.github.ben-manes.caffeine:caffeine'
+ 
+     runtimeOnly 'com.h2database:h2'
+ 
+diff --git a/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetLeaseBatchApplication.java b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetLeaseBatchApplication.java
+index 95e21f0e1dddce5a89946eaf69b35872e9631d4a..8e04e3a31fe909f39413ea4c05c16b8abd296559 100644
+--- a/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetLeaseBatchApplication.java
++++ b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetLeaseBatchApplication.java
+@@ -4,23 +4,19 @@
+ import org.springframework.boot.WebApplicationType;
+ import org.springframework.boot.autoconfigure.SpringBootApplication;
+ import org.springframework.boot.autoconfigure.domain.EntityScan;
+-import org.springframework.cloud.client.discovery.EnableDiscoveryClient;
+ import org.springframework.context.ConfigurableApplicationContext;
+ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
+ 
+-@SpringBootApplication(scanBasePackages = {
+-        "com.ho.account.asset",
+-        "com.ho.account.masterdata.core"
+-})
+-@EnableDiscoveryClient
+-@EntityScan(basePackages = {
+-        "com.ho.account.asset.domain",
+-        "com.ho.account.masterdata.core.domain"
+-})
+-@EnableJpaRepositories(basePackages = {
+-        "com.ho.account.asset.repository",
+-        "com.ho.account.masterdata.core.infrastructure.persistence"
+-})
++/**
++ * Asset Lease 배치 전용 composition root.
++ *
++ * <p>HTTP 서버, Eureka 등록, Master Data repository/entity scan 없이 Asset Lease core와
++ * Batch Job만 조립한다. 실행할 Job은 {@code spring.batch.job.name}으로 명시하며,
++ * 기본 설정은 Job 자동 실행을 비활성화한다.</p>
++ */
++@SpringBootApplication(scanBasePackages = "com.ho.account.asset")
++@EntityScan(basePackages = "com.ho.account.asset.domain")
++@EnableJpaRepositories(basePackages = "com.ho.account.asset.repository")
+ public class AssetLeaseBatchApplication {
+     public static void main(String[] args) {
+         SpringApplication application = new SpringApplication(AssetLeaseBatchApplication.class);
+@@ -43,4 +39,4 @@ private static boolean containsJobName(String[] args) {
+         }
+         return false;
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetLeaseBatchJobRegistryConfiguration.java b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetLeaseBatchJobRegistryConfiguration.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b649208e9b2d3a5f1e7d4e654622bd091b33bfae
+--- /dev/null
++++ b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetLeaseBatchJobRegistryConfiguration.java
+@@ -0,0 +1,49 @@
++package com.ho.account.asset.batch;
++
++import org.springframework.batch.core.configuration.JobRegistry;
++import org.springframework.batch.core.configuration.support.JobRegistrySmartInitializingSingleton;
++import org.springframework.beans.BeansException;
++import org.springframework.beans.factory.config.BeanDefinition;
++import org.springframework.beans.factory.config.ConfigurableListableBeanFactory;
++import org.springframework.beans.factory.support.BeanDefinitionRegistry;
++import org.springframework.beans.factory.support.BeanDefinitionRegistryPostProcessor;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.context.annotation.Role;
++
++/**
++ * Asset Lease Job bean을 stable name으로 {@link JobRegistry}에 등록한다.
++ *
++ * <p>Spring Boot의 구형 post-processor와 Spring Batch의 현재 등록기를 동시에 사용하면
++ * 같은 Job이 중복 등록될 수 있으므로 현재 등록기 하나만 유지한다.</p>
++ */
++@Configuration(proxyBeanMethods = false)
++class AssetLeaseBatchJobRegistryConfiguration {
++
++    private static final String JOB_REGISTRY_BEAN_POST_PROCESSOR = "jobRegistryBeanPostProcessor";
++
++    @Bean
++    @Role(BeanDefinition.ROLE_INFRASTRUCTURE)
++    static BeanDefinitionRegistryPostProcessor assetLeaseBatchJobRegistryBeanPostProcessorRemoval() {
++        return new BeanDefinitionRegistryPostProcessor() {
++            @Override
++            public void postProcessBeanDefinitionRegistry(BeanDefinitionRegistry registry) throws BeansException {
++                if (registry.containsBeanDefinition(JOB_REGISTRY_BEAN_POST_PROCESSOR)) {
++                    registry.removeBeanDefinition(JOB_REGISTRY_BEAN_POST_PROCESSOR);
++                }
++            }
++
++            @Override
++            public void postProcessBeanFactory(ConfigurableListableBeanFactory beanFactory) throws BeansException {
++                // Bean definition removal is the only work required.
++            }
++        };
++    }
++
++    @Bean
++    @Role(BeanDefinition.ROLE_INFRASTRUCTURE)
++    JobRegistrySmartInitializingSingleton assetLeaseJobRegistrySmartInitializingSingleton(
++            JobRegistry jobRegistry) {
++        return new JobRegistrySmartInitializingSingleton(jobRegistry);
++    }
++}
+diff --git a/asset-lease/batch/src/main/java/com/ho/account/asset/batch/LeaseMonthlyAccountingJobConfiguration.java b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/LeaseMonthlyAccountingJobConfiguration.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5129c3b3dd5126533d6b254d3e4a0bafb0501d07
+--- /dev/null
++++ b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/LeaseMonthlyAccountingJobConfiguration.java
+@@ -0,0 +1,113 @@
++package com.ho.account.asset.batch;
++
++import com.ho.account.asset.application.port.in.LeaseUseCase;
++import java.time.YearMonth;
++import java.time.format.DateTimeParseException;
++import java.util.regex.Pattern;
++import org.springframework.batch.core.Job;
++import org.springframework.batch.core.JobParameters;
++import org.springframework.batch.core.JobParametersInvalidException;
++import org.springframework.batch.core.JobParametersValidator;
++import org.springframework.batch.core.Step;
++import org.springframework.batch.core.job.builder.JobBuilder;
++import org.springframework.batch.core.repository.JobRepository;
++import org.springframework.batch.core.step.builder.StepBuilder;
++import org.springframework.batch.core.step.tasklet.Tasklet;
++import org.springframework.batch.repeat.RepeatStatus;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.transaction.PlatformTransactionManager;
++
++/**
++ * IFRS 16 월별 회계처리 Job의 파라미터와 실행 흐름만 담당한다.
++ *
++ * <p>{@code accountingPeriod=YYYY-MM}은 식별 파라미터다. 증분 실행자를 사용하지 않으므로
++ * 성공한 회계기간은 같은 JobInstance로 다시 실행할 수 없고, 실패한 실행만 같은 파라미터로
++ * 재시작할 수 있다. {@code actor}는 필수 감사 파라미터이며 운영 launcher에서는
++ * non-identifying으로 전달해야 actor 변경이 회계기간 JobInstance를 새로 만들지 않는다.</p>
++ *
++ * <p>Tasklet은 Step 트랜잭션 안에서 core 유즈케이스를 한 번 호출한다. 리스 스케줄 선택,
++ * 계산, 상태 전이, 멱등성, 감사/이벤트 처리는 모두 core가 소유하며 예외는 삼키지 않아
++ * Step과 Job 실패로 전파된다. 현재 계약은 회계기간 하나를 core 트랜잭션 하나로 처리하므로
++ * chunk/partition을 추가하지 않는다. core가 재시작 가능한 범위 계약을 제공하기 전에는
++ * Batch가 임의로 병렬화하지 않는다.</p>
++ */
++@Configuration(proxyBeanMethods = false)
++public class LeaseMonthlyAccountingJobConfiguration {
++
++    public static final String JOB_NAME = "leaseMonthlyAccountingJob";
++    public static final String STEP_NAME = "leaseMonthlyAccountingStep";
++    static final String ACCOUNTING_PERIOD_PARAMETER = "accountingPeriod";
++    static final String ACTOR_PARAMETER = "actor";
++
++    private static final Pattern ACCOUNTING_PERIOD =
++            Pattern.compile("[1-9][0-9]{3}-(0[1-9]|1[0-2])");
++
++    @Bean
++    public Job leaseMonthlyAccountingJob(
++            JobRepository jobRepository,
++            Step leaseMonthlyAccountingStep,
++            JobParametersValidator leaseMonthlyAccountingJobParametersValidator) {
++        return new JobBuilder(JOB_NAME, jobRepository)
++                .validator(leaseMonthlyAccountingJobParametersValidator)
++                .start(leaseMonthlyAccountingStep)
++                .build();
++    }
++
++    @Bean
++    public Step leaseMonthlyAccountingStep(
++            JobRepository jobRepository,
++            PlatformTransactionManager transactionManager,
++            Tasklet leaseMonthlyAccountingTasklet) {
++        return new StepBuilder(STEP_NAME, jobRepository)
++                .tasklet(leaseMonthlyAccountingTasklet, transactionManager)
++                .build();
++    }
++
++    @Bean
++    public JobParametersValidator leaseMonthlyAccountingJobParametersValidator() {
++        return parameters -> {
++            requireAccountingPeriod(parameters);
++            requireActor(parameters);
++        };
++    }
++
++    @Bean
++    public Tasklet leaseMonthlyAccountingTasklet(LeaseUseCase leaseUseCase) {
++        return (contribution, chunkContext) -> {
++            JobParameters parameters = contribution.getStepExecution().getJobParameters();
++            YearMonth accountingPeriod = requireAccountingPeriod(parameters);
++            String actor = requireActor(parameters);
++
++            leaseUseCase.processAccountingPeriod(accountingPeriod, actor);
++            return RepeatStatus.FINISHED;
++        };
++    }
++
++    static YearMonth requireAccountingPeriod(JobParameters parameters)
++            throws JobParametersInvalidException {
++        String value = parameters == null ? null : parameters.getString(ACCOUNTING_PERIOD_PARAMETER);
++        if (value == null || !ACCOUNTING_PERIOD.matcher(value).matches()) {
++            throw invalidAccountingPeriod();
++        }
++        try {
++            return YearMonth.parse(value);
++        } catch (DateTimeParseException exception) {
++            throw invalidAccountingPeriod();
++        }
++    }
++
++    static String requireActor(JobParameters parameters) throws JobParametersInvalidException {
++        String value = parameters == null ? null : parameters.getString(ACTOR_PARAMETER);
++        if (value == null || value.isBlank()) {
++            throw new JobParametersInvalidException(
++                    "actor job parameter is required and must not be blank.");
++        }
++        return value.trim();
++    }
++
++    private static JobParametersInvalidException invalidAccountingPeriod() {
++        return new JobParametersInvalidException(
++                "accountingPeriod job parameter is required and must use YYYY-MM.");
++    }
++}
+diff --git a/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetLeaseBatchApplicationContextTest.java b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetLeaseBatchApplicationContextTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..03e3a05e7ec92d3fe8f091a6dba0eff77f25b250
+--- /dev/null
++++ b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetLeaseBatchApplicationContextTest.java
+@@ -0,0 +1,60 @@
++package com.ho.account.asset.batch;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.batch.core.Job;
++import org.springframework.batch.core.configuration.JobRegistry;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Qualifier;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.context.ApplicationContext;
++import org.springframework.core.env.Environment;
++
++@SpringBootTest(
++        classes = AssetLeaseBatchApplication.class,
++        webEnvironment = SpringBootTest.WebEnvironment.NONE,
++        properties = {
++                "spring.batch.job.enabled=false",
++                "spring.batch.jdbc.initialize-schema=always",
++                "spring.datasource.url=jdbc:h2:mem:asset_lease_batch_context;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1",
++                "spring.jpa.hibernate.ddl-auto=create-drop",
++                "spring.flyway.enabled=false"
++        })
++class AssetLeaseBatchApplicationContextTest {
++
++    @Autowired
++    private ApplicationContext applicationContext;
++
++    @Autowired
++    private Environment environment;
++
++    @Autowired
++    private JobRegistry jobRegistry;
++
++    @Autowired
++    @Qualifier("assetDepreciationJob")
++    private Job assetDepreciationJob;
++
++    @Autowired
++    @Qualifier("leaseMonthlyAccountingJob")
++    private Job leaseMonthlyAccountingJob;
++
++    @Test
++    void compositionRootIsNonWebLocalAndRegistersBothStableJobNames() throws Exception {
++        assertThat(applicationContext.getBean(AssetLeaseBatchApplication.class)).isNotNull();
++        assertThat(environment.getProperty("spring.main.web-application-type")).isEqualTo("none");
++        assertThat(environment.getProperty("spring.batch.job.enabled", Boolean.class)).isFalse();
++        assertThat(environment.getProperty("eureka.client.enabled", Boolean.class)).isFalse();
++        assertThat(jobRegistry.getJob("assetDepreciationJob")).isSameAs(assetDepreciationJob);
++        assertThat(jobRegistry.getJob(LeaseMonthlyAccountingJobConfiguration.JOB_NAME))
++                .isSameAs(leaseMonthlyAccountingJob);
++    }
++
++    @Test
++    void compositionRootDoesNotScanMasterDataRepositories() {
++        assertThat(applicationContext.containsBean("businessPartnerRepository")).isFalse();
++        assertThat(applicationContext.containsBean("accountSubjectRepository")).isFalse();
++        assertThat(applicationContext.containsBean("fiscalPeriodRepository")).isFalse();
++    }
++}
+diff --git a/asset-lease/batch/src/test/java/com/ho/account/asset/batch/LeaseMonthlyAccountingJobTest.java b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/LeaseMonthlyAccountingJobTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7eb9d2e7e4f01ee4508bdea3d947250d4201bb65
+--- /dev/null
++++ b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/LeaseMonthlyAccountingJobTest.java
+@@ -0,0 +1,148 @@
++package com.ho.account.asset.batch;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.mockito.Mockito.times;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++import com.ho.account.asset.application.port.in.LeaseUseCase;
++import java.time.YearMonth;
++import java.util.stream.Stream;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.params.ParameterizedTest;
++import org.junit.jupiter.params.provider.Arguments;
++import org.junit.jupiter.params.provider.MethodSource;
++import org.springframework.batch.core.BatchStatus;
++import org.springframework.batch.core.JobExecution;
++import org.springframework.batch.core.JobParameters;
++import org.springframework.batch.core.JobParametersBuilder;
++import org.springframework.batch.core.JobParametersInvalidException;
++import org.springframework.batch.core.repository.JobInstanceAlreadyCompleteException;
++import org.springframework.batch.test.JobLauncherTestUtils;
++import org.springframework.batch.test.context.SpringBatchTest;
++import org.springframework.boot.SpringBootConfiguration;
++import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.boot.test.mock.mockito.MockBean;
++import org.springframework.context.annotation.Import;
++
++@SpringBatchTest
++@SpringBootTest(
++        classes = LeaseMonthlyAccountingJobTest.TestApplication.class,
++        properties = {
++                "spring.batch.job.enabled=false",
++                "spring.batch.jdbc.initialize-schema=always",
++                "spring.datasource.url=jdbc:h2:mem:lease_monthly_job;MODE=PostgreSQL;DB_CLOSE_DELAY=-1",
++                "spring.jpa.hibernate.ddl-auto=none",
++                "spring.flyway.enabled=false",
++                "spring.cloud.config.enabled=false",
++                "spring.cloud.discovery.enabled=false",
++                "spring.cloud.vault.enabled=false",
++                "eureka.client.enabled=false"
++        })
++class LeaseMonthlyAccountingJobTest {
++
++    @MockBean
++    private LeaseUseCase leaseUseCase;
++
++    @jakarta.annotation.Resource
++    private JobLauncherTestUtils jobLauncherTestUtils;
++
++    @ParameterizedTest(name = "{0}")
++    @MethodSource("invalidParameters")
++    void missingOrInvalidParametersFailBeforeCoreDelegation(
++            String scenario,
++            JobParameters parameters,
++            String expectedMessage) {
++        assertThatThrownBy(() -> jobLauncherTestUtils.launchJob(parameters))
++                .isInstanceOf(JobParametersInvalidException.class)
++                .hasMessageContaining(expectedMessage);
++    }
++
++    @Test
++    void validParametersDelegateTheParsedPeriodAndTrimmedActor() throws Exception {
++        when(leaseUseCase.processAccountingPeriod(YearMonth.of(2026, 7), "lease-operator"))
++                .thenReturn(null);
++
++        JobExecution execution = jobLauncherTestUtils.launchJob(parameters("2026-07", " lease-operator "));
++
++        assertThat(execution.getStatus()).isEqualTo(BatchStatus.COMPLETED);
++        verify(leaseUseCase).processAccountingPeriod(YearMonth.of(2026, 7), "lease-operator");
++    }
++
++    @Test
++    void coreFailureFailsTheJobAndTheSamePeriodCanRestart() throws Exception {
++        when(leaseUseCase.processAccountingPeriod(YearMonth.of(2026, 8), "operator"))
++                .thenThrow(new IllegalStateException("lease accounting failed"))
++                .thenReturn(null);
++        JobParameters parameters = parameters("2026-08", "operator");
++
++        JobExecution failed = jobLauncherTestUtils.launchJob(parameters);
++        JobExecution restarted = jobLauncherTestUtils.launchJob(parameters);
++
++        assertThat(failed.getStatus()).isEqualTo(BatchStatus.FAILED);
++        assertThat(failed.getAllFailureExceptions())
++                .anyMatch(exception -> exception.getMessage().contains("lease accounting failed"));
++        assertThat(restarted.getStatus()).isEqualTo(BatchStatus.COMPLETED);
++        verify(leaseUseCase, times(2))
++                .processAccountingPeriod(YearMonth.of(2026, 8), "operator");
++    }
++
++    @Test
++    void completedPeriodCannotRunAgainWithOnlyANonIdentifyingActorChange() throws Exception {
++        when(leaseUseCase.processAccountingPeriod(YearMonth.of(2026, 9), "first"))
++                .thenReturn(null);
++
++        assertThat(jobLauncherTestUtils.launchJob(parameters("2026-09", "first")).getStatus())
++                .isEqualTo(BatchStatus.COMPLETED);
++
++        assertThatThrownBy(() -> jobLauncherTestUtils.launchJob(parameters("2026-09", "second")))
++                .isInstanceOf(JobInstanceAlreadyCompleteException.class);
++    }
++
++    private static JobParameters parameters(String accountingPeriod, String actor) {
++        return new JobParametersBuilder()
++                .addString("accountingPeriod", accountingPeriod, true)
++                .addString("actor", actor, false)
++                .toJobParameters();
++    }
++
++    private static Stream<Arguments> invalidParameters() {
++        return Stream.of(
++                Arguments.of(
++                        "missing accounting period",
++                        new JobParametersBuilder()
++                                .addString("actor", "operator", false)
++                                .toJobParameters(),
++                        "accountingPeriod"),
++                Arguments.of(
++                        "invalid accounting period shape",
++                        parameters("2026-7", "operator"),
++                        "YYYY-MM"),
++                Arguments.of(
++                        "invalid accounting month",
++                        parameters("2026-13", "operator"),
++                        "YYYY-MM"),
++                Arguments.of(
++                        "accounting period has whitespace",
++                        parameters(" 2026-07 ", "operator"),
++                        "YYYY-MM"),
++                Arguments.of(
++                        "missing actor",
++                        new JobParametersBuilder()
++                                .addString("accountingPeriod", "2026-07", true)
++                                .toJobParameters(),
++                        "actor"),
++                Arguments.of(
++                        "blank actor",
++                        parameters("2026-07", "   "),
++                        "actor"));
++    }
++
++    @SpringBootConfiguration
++    @EnableAutoConfiguration
++    @Import(LeaseMonthlyAccountingJobConfiguration.class)
++    static class TestApplication {
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseAccountingPeriodResult.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseAccountingPeriodResult.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..d53fe5332dd7f3669214c751aa86aa2739ed2a70
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseAccountingPeriodResult.java
+@@ -0,0 +1,16 @@
++package com.ho.account.asset.application.port.in;
++
++import java.time.YearMonth;
++import java.util.List;
++
++public record LeaseAccountingPeriodResult(
++        YearMonth accountingPeriod,
++        int eligibleContracts,
++        List<Long> processedContractIds,
++        List<Long> alreadyProcessedContractIds) {
++
++    public LeaseAccountingPeriodResult {
++        processedContractIds = List.copyOf(processedContractIds);
++        alreadyProcessedContractIds = List.copyOf(alreadyProcessedContractIds);
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseRemeasurementResult.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseRemeasurementResult.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..764fa747f660d3d6d67503ad73f1cb66d9e579ca
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseRemeasurementResult.java
+@@ -0,0 +1,10 @@
++package com.ho.account.asset.application.port.in;
++
++import com.ho.account.asset.domain.LeaseContract;
++import com.ho.account.asset.domain.LeaseRemeasurement;
++
++public record LeaseRemeasurementResult(
++        LeaseContract contract,
++        LeaseRemeasurement remeasurement,
++        boolean replayed) {
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseUseCase.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseUseCase.java
+index 6d8744d44383c44053fb4b827ee408b465afc060..154b38489da11ff192878cc961d9e895909d9914 100644
+--- a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseUseCase.java
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/LeaseUseCase.java
+@@ -1,16 +1,32 @@
+ package com.ho.account.asset.application.port.in;
+ 
+ import com.ho.account.asset.domain.LeaseContract;
+-import java.math.BigDecimal;
+ import java.time.LocalDate;
++import java.time.YearMonth;
+ import java.util.List;
+ import java.util.Optional;
+ 
+ public interface LeaseUseCase {
+-    LeaseContract registerLeaseContract(LeaseContract contract, String actor);
+-    void processMonthlyLeaseAccounting(LocalDate processDate, String actor);
++
++    LeaseContract registerLeaseContract(RegisterLeaseContractCommand command);
++
++    /**
++     * API와 Batch가 함께 사용하는 기술 중립 월 회계 경계.
++     */
++    LeaseAccountingPeriodResult processAccountingPeriod(YearMonth accountingPeriod, String actor);
++
++    default void processMonthlyLeaseAccounting(LocalDate processDate, String actor) {
++        if (processDate == null) {
++            throw new IllegalArgumentException("processDate is required");
++        }
++        processAccountingPeriod(YearMonth.from(processDate), actor);
++    }
++
+     void processMonthlyLeasePayment(LocalDate paymentDate);
+-    LeaseContract remeasureLease(Long contractId, LocalDate remeasureDate, BigDecimal newPayment, LocalDate newEndDate, BigDecimal newRate, String actor);
++
++    LeaseRemeasurementResult remeasureLease(RemeasureLeaseCommand command);
++
+     Optional<LeaseContract> getLeaseContract(Long id);
++
+     List<LeaseContract> getAllActiveLeaseContracts();
+-}
+\ No newline at end of file
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/RegisterLeaseContractCommand.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/RegisterLeaseContractCommand.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..feb4182aefbde1e93846377171cfb8186676c768
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/RegisterLeaseContractCommand.java
+@@ -0,0 +1,21 @@
++package com.ho.account.asset.application.port.in;
++
++import java.math.BigDecimal;
++import java.time.LocalDate;
++
++public record RegisterLeaseContractCommand(
++        String contractNo,
++        String contractName,
++        String lessorCode,
++        LocalDate startDate,
++        LocalDate endDate,
++        BigDecimal monthlyPayment,
++        int paymentDay,
++        BigDecimal annualPercentageRate,
++        String departmentCode,
++        String expenseAccountCode,
++        boolean ifrs16Applicable,
++        boolean shortTermLease,
++        boolean lowValueLease,
++        String actor) {
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/RemeasureLeaseCommand.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/RemeasureLeaseCommand.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a2c5adf2e687b1298716e96a5144af2f3cf96822
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/in/RemeasureLeaseCommand.java
+@@ -0,0 +1,14 @@
++package com.ho.account.asset.application.port.in;
++
++import java.math.BigDecimal;
++import java.time.LocalDate;
++
++public record RemeasureLeaseCommand(
++        String requestKey,
++        Long contractId,
++        LocalDate effectiveDate,
++        BigDecimal newMonthlyPayment,
++        LocalDate newEndDate,
++        BigDecimal newAnnualPercentageRate,
++        String actor) {
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/out/LeasePersistencePort.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/out/LeasePersistencePort.java
+index fcf4e27723197876a8f88a9396d6fbc8ff1b6396..7804ef0b678c028f259a0376bfc78fbb7c72c7bb 100644
+--- a/asset-lease/core/src/main/java/com/ho/account/asset/application/port/out/LeasePersistencePort.java
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/port/out/LeasePersistencePort.java
+@@ -1,25 +1,72 @@
+ package com.ho.account.asset.application.port.out;
+ 
++import com.ho.account.asset.domain.LeaseAccountingState;
+ import com.ho.account.asset.domain.LeaseContract;
+ import com.ho.account.asset.domain.LeaseLiability;
+ import com.ho.account.asset.domain.LeasePaymentSchedule;
++import com.ho.account.asset.domain.LeaseRemeasurement;
+ import com.ho.account.asset.domain.RightOfUseAsset;
++import java.time.LocalDate;
++import java.time.YearMonth;
+ import java.util.List;
+ import java.util.Optional;
+ 
++/**
++ * 리스 Aggregate 영속화와 동시성 권한을 추상화한다.
++ *
++ * <p>{@code *ForUpdate} 조회는 반환된 상태가 현재 트랜잭션이 끝날 때까지 다른 실행에 의해
++ * 동시에 변경되지 않도록 보장해야 한다. 월 회계와 재측정 멱등성은 이 잠금 계약에 의존한다.</p>
++ */
+ public interface LeasePersistencePort {
++
+     LeaseContract saveContract(LeaseContract contract);
++
+     Optional<LeaseContract> findContractById(Long id);
+-    List<LeaseContract> findActiveContracts(String status);
+-    List<LeaseContract> findIfrs16ApplicableActiveContracts();
+ 
+-    RightOfUseAsset saveROUAsset(RightOfUseAsset asset);
+-    Optional<RightOfUseAsset> findROUAssetByContract(LeaseContract contract);
++    Optional<LeaseContract> findContractByIdForUpdate(Long id);
++
++    boolean existsContractByContractNo(String contractNo);
++
++    List<LeaseContract> findActiveContracts();
++
++    List<Long> findCapitalizedContractIdsForPeriod(YearMonth accountingPeriod);
++
++    /**
++     * 계약, ROU, 부채, 해당 기간 스케줄을 동일한 잠금 순서로 획득한다.
++     */
++    Optional<LeaseAccountingState> findAccountingStateForUpdate(Long contractId, YearMonth accountingPeriod);
++
++    RightOfUseAsset saveRightOfUseAsset(RightOfUseAsset asset);
++
++    Optional<RightOfUseAsset> findRightOfUseAssetByContractIdForUpdate(Long contractId);
+ 
+     LeaseLiability saveLiability(LeaseLiability liability);
+-    Optional<LeaseLiability> findLiabilityByContract(LeaseContract contract);
++
++    Optional<LeaseLiability> findLiabilityByContractIdForUpdate(Long contractId);
+ 
+     void savePaymentSchedules(List<LeasePaymentSchedule> schedules);
+-    void savePaymentSchedule(LeasePaymentSchedule schedule);
+-    List<LeasePaymentSchedule> findSchedulesByContract(LeaseContract contract);
++
++    LeasePaymentSchedule savePaymentSchedule(LeasePaymentSchedule schedule);
++
++    List<LeasePaymentSchedule> findSchedulesByContractId(Long contractId);
++
++    Optional<LeasePaymentSchedule> findPaymentScheduleForUpdate(Long contractId, YearMonth accountingPeriod);
++
++    /**
++     * effectiveDate 이전 및 ACCOUNTED/PAYMENT_REQUESTED/PAID 이력은 보존하고,
++     * effectiveDate 이후 SCHEDULED 행만 새 스케줄로 원자적으로 교체한다.
++     */
++    void replaceFutureSchedules(
++            Long contractId,
++            LocalDate effectiveDate,
++            List<LeasePaymentSchedule> replacementSchedules);
++
++    /**
++     * 요청 키별 DB advisory/row lock. 존재 여부 조회보다 먼저 호출해야 한다.
++     */
++    void lockRemeasurementRequestKey(String requestKey);
++
++    Optional<LeaseRemeasurement> findRemeasurementByRequestKey(String requestKey);
++
++    LeaseRemeasurement saveRemeasurement(LeaseRemeasurement remeasurement);
+ }
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseConflictException.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseConflictException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..63c46dc20a2f61cf7bf4739dcb9397b119428fa1
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseConflictException.java
+@@ -0,0 +1,8 @@
++package com.ho.account.asset.application.service;
++
++public class LeaseConflictException extends RuntimeException {
++
++    public LeaseConflictException(String message) {
++        super(message);
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseEntryService.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseEntryService.java
+index 33e2a18ad7bc71acde9137f8c11eab1e2f19d9fe..4ccb4604c0c64d96acf7a77c1dac2d67caf58c9a 100644
+--- a/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseEntryService.java
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseEntryService.java
+@@ -1,256 +1,243 @@
+ package com.ho.account.asset.application.service;
+ 
++import com.ho.account.asset.application.port.in.LeaseAccountingPeriodResult;
++import com.ho.account.asset.application.port.in.LeaseRemeasurementResult;
+ import com.ho.account.asset.application.port.in.LeaseUseCase;
++import com.ho.account.asset.application.port.in.RegisterLeaseContractCommand;
++import com.ho.account.asset.application.port.in.RemeasureLeaseCommand;
+ import com.ho.account.asset.application.port.out.AssetEventPort;
+ import com.ho.account.asset.application.port.out.LeaseAccountMappingPort;
+ import com.ho.account.asset.application.port.out.LeasePersistencePort;
++import com.ho.account.asset.domain.LeaseAccountingState;
+ import com.ho.account.asset.domain.LeaseContract;
++import com.ho.account.asset.domain.LeaseDomainException;
+ import com.ho.account.asset.domain.LeaseLiability;
++import com.ho.account.asset.domain.LeaseMeasurement;
+ import com.ho.account.asset.domain.LeasePaymentSchedule;
++import com.ho.account.asset.domain.LeasePaymentScheduleStatus;
++import com.ho.account.asset.domain.LeasePrecision;
++import com.ho.account.asset.domain.LeaseRemeasurement;
+ import com.ho.account.asset.domain.RightOfUseAsset;
+ import com.ho.account.contracts.expenditure.LeasePaymentResolutionCommand;
+ import com.ho.account.contracts.expenditure.LeasePaymentResolutionLineCommand;
+ import com.ho.account.contracts.expenditure.LeasePaymentResolutionPort;
+-import lombok.RequiredArgsConstructor;
+-import lombok.extern.slf4j.Slf4j;
+-import org.springframework.stereotype.Service;
+-import org.springframework.transaction.annotation.Transactional;
+-
+ import java.math.BigDecimal;
+-import java.math.RoundingMode;
+ import java.time.LocalDate;
++import java.time.YearMonth;
+ import java.util.ArrayList;
++import java.util.Comparator;
+ import java.util.HashMap;
+ import java.util.List;
+ import java.util.Map;
+ import java.util.Optional;
++import lombok.RequiredArgsConstructor;
++import org.springframework.stereotype.Service;
++import org.springframework.transaction.annotation.Transactional;
+ 
+-@Slf4j
+ @Service
+ @RequiredArgsConstructor
+ public class LeaseEntryService implements LeaseUseCase {
+ 
++    private static final String TOPIC = "transaction-events";
++
+     private final LeasePersistencePort persistencePort;
+     private final AssetEventPort eventPort;
+     private final LeasePaymentResolutionPort leasePaymentResolutionPort;
+     private final LeaseAccountMappingPort leaseAccountMappingPort;
+ 
+-    private static final String TOPIC = "transaction-events";
+-
+     @Override
+     @Transactional
+-    public LeaseContract registerLeaseContract(LeaseContract contract, String actor) {
+-        LeaseContract savedContract = persistencePort.saveContract(contract);
++    public LeaseContract registerLeaseContract(RegisterLeaseContractCommand command) {
++        if (command == null) {
++            throw new LeaseValidationException("Lease registration command is required");
++        }
++        String actor = requireActor(command.actor());
++        if (persistencePort.existsContractByContractNo(requireText(command.contractNo(), "contractNo"))) {
++            throw new LeaseConflictException("Lease contract number already exists: " + command.contractNo());
++        }
+ 
+-        if (savedContract.isIfrs16Applicable() && !savedContract.isShortTermLease() && !savedContract.isLowValueLease()) {
+-            recognizeInitialLease(savedContract, requireActor(actor));
++        try {
++            LeaseContract contract = LeaseContract.create(
++                    command.contractNo(),
++                    command.contractName(),
++                    command.lessorCode(),
++                    command.startDate(),
++                    command.endDate(),
++                    command.monthlyPayment(),
++                    command.paymentDay(),
++                    command.annualPercentageRate(),
++                    command.departmentCode(),
++                    command.expenseAccountCode(),
++                    command.ifrs16Applicable(),
++                    command.shortTermLease(),
++                    command.lowValueLease());
++            LeaseContract saved = persistencePort.saveContract(contract);
++            if (saved.isCapitalizedIfrs16Lease()) {
++                recognizeInitialLease(saved, actor);
++            }
++            return saved;
++        } catch (LeaseDomainException exception) {
++            throw new LeaseValidationException(exception.getMessage());
+         }
+-        return savedContract;
+     }
+ 
+     private void recognizeInitialLease(LeaseContract contract, String actor) {
+-        RightOfUseAsset rouAsset = new RightOfUseAsset();
+-        rouAsset.setLeaseContract(contract);
+-        rouAsset.setAssetName(contract.getContractName() + " - ROU");
+-        rouAsset.setRecognitionDate(contract.getStartDate());
+-        rouAsset.setInitialValue(contract.getInitialRightOfUseAssetValue());
+-        rouAsset.setCurrentBookValue(contract.getInitialRightOfUseAssetValue());
+-        long totalMonths = contract.getStartDate().until(contract.getEndDate()).toTotalMonths();
+-        rouAsset.setDepreciationAmountPerPeriod(totalMonths > 0 
+-                ? contract.getInitialRightOfUseAssetValue().divide(new BigDecimal(totalMonths), 2, RoundingMode.HALF_UP) 
+-                : BigDecimal.ZERO);
+-        persistencePort.saveROUAsset(rouAsset);
+-
+-        LeaseLiability leaseLiability = new LeaseLiability();
+-        leaseLiability.setLeaseContract(contract);
+-        leaseLiability.setRecognitionDate(contract.getStartDate());
+-        leaseLiability.setInitialValue(contract.getInitialLeaseLiabilityValue());
+-        leaseLiability.setCurrentValue(contract.getInitialLeaseLiabilityValue());
+-        persistencePort.saveLiability(leaseLiability);
+-
+-        generateLeasePaymentSchedule(contract, leaseLiability);
+-
+-        Map<String, Object> event = new HashMap<>();
+-        event.put("transactionType", "IFRS16_INITIAL_RECOGNITION");
+-        event.put("contractId", contract.getId());
+-        event.put("rouAmount", contract.getInitialRightOfUseAssetValue());
+-        event.put("liabilityAmount", contract.getInitialLeaseLiabilityValue());
+-        event.put("accountingDate", contract.getStartDate().toString());
+-        event.put("deptCode", contract.getDepartmentCode());
+-        event.put("actor", actor);
+-        
++        LeaseMeasurement measurement = contract.initialMeasurement();
++        RightOfUseAsset rightOfUseAsset = RightOfUseAsset.recognize(
++                contract.getId(),
++                contract.getContractName() + " - ROU",
++                contract.getStartDate(),
++                measurement.rightOfUseAsset(),
++                measurement.periodCount());
++        LeaseLiability liability = LeaseLiability.recognize(
++                contract.getId(),
++                contract.getStartDate(),
++                measurement.leaseLiability());
++        persistencePort.saveRightOfUseAsset(rightOfUseAsset);
++        persistencePort.saveLiability(liability);
++        persistencePort.savePaymentSchedules(measurement.schedules());
++
++        String sourceId = "LEASE_INITIAL:" + contract.getId();
++        Map<String, Object> event = baseEvent(
++                "IFRS16_INITIAL_RECOGNITION", sourceId, contract, contract.getStartDate(), actor);
++        event.put("rouAmount", measurement.rightOfUseAsset());
++        event.put("liabilityAmount", measurement.leaseLiability());
++        event.put("paymentPeriods", measurement.periodCount());
+         eventPort.sendAssetEvent(TOPIC, event);
+     }
+ 
+     @Override
+     @Transactional
+-    public void processMonthlyLeaseAccounting(LocalDate processDate, String actor) {
++    public LeaseAccountingPeriodResult processAccountingPeriod(YearMonth accountingPeriod, String actor) {
++        if (accountingPeriod == null) {
++            throw new LeaseValidationException("accountingPeriod is required");
++        }
+         String auditActor = requireActor(actor);
+-        List<LeaseContract> activeContracts = persistencePort.findIfrs16ApplicableActiveContracts();
+-        for (LeaseContract contract : activeContracts) {
+-            processContractMonthlyAccounting(contract, processDate, auditActor);
++        List<Long> contractIds = new ArrayList<>(
++                persistencePort.findCapitalizedContractIdsForPeriod(accountingPeriod));
++        contractIds.sort(Comparator.naturalOrder());
++
++        List<Long> processed = new ArrayList<>();
++        List<Long> alreadyProcessed = new ArrayList<>();
++        for (Long contractId : contractIds) {
++            LeaseAccountingState state = persistencePort
++                    .findAccountingStateForUpdate(contractId, accountingPeriod)
++                    .orElseThrow(() -> new LeaseConflictException(
++                            "Complete locked lease accounting state not found for contract "
++                                    + contractId + " and period " + accountingPeriod));
++            if (state.schedule().getStatus() != LeasePaymentScheduleStatus.SCHEDULED) {
++                alreadyProcessed.add(contractId);
++                continue;
++            }
++            processAccountingState(state, accountingPeriod, auditActor);
++            processed.add(contractId);
+         }
++        return new LeaseAccountingPeriodResult(
++                accountingPeriod, contractIds.size(), processed, alreadyProcessed);
+     }
+ 
+-    @Override
+-    @Transactional
+-    public void processMonthlyLeasePayment(LocalDate paymentDate) {
+-        List<LeaseContract> activeContracts = persistencePort.findActiveContracts("ACTIVE");
+-
+-        for (LeaseContract contract : activeContracts) {
+-            if (contract.getPaymentDay() == paymentDate.getDayOfMonth()) {
+-                createLeaseExpenditure(contract, paymentDate);
++    private void processAccountingState(
++            LeaseAccountingState state,
++            YearMonth accountingPeriod,
++            String actor) {
++        try {
++            BigDecimal depreciation = state.rightOfUseAsset().depreciateOnePeriod();
++            state.liability().account(state.schedule());
++            if (!state.schedule().account()) {
++                throw new LeaseConflictException("Lease schedule was already accounted");
+             }
++            persistencePort.saveRightOfUseAsset(state.rightOfUseAsset());
++            persistencePort.saveLiability(state.liability());
++            persistencePort.savePaymentSchedule(state.schedule());
++
++            String sourceId = "LEASE_ACCOUNTING:" + state.contract().getId() + ":" + accountingPeriod;
++            Map<String, Object> event = baseEvent(
++                    "IFRS16_MONTHLY_PROCESS",
++                    sourceId,
++                    state.contract(),
++                    state.schedule().getPaymentDate(),
++                    actor);
++            event.put("accountingPeriod", accountingPeriod.toString());
++            event.put("depreciationAmount", depreciation);
++            event.put("interestAmount", state.schedule().getInterestPortion());
++            event.put("principalAmount", state.schedule().getPrincipalPortion());
++            event.put("totalPayment", state.schedule().getScheduledPaymentAmount());
++            eventPort.sendAssetEvent(TOPIC, event);
++        } catch (LeaseDomainException exception) {
++            throw new LeaseConflictException(exception.getMessage());
+         }
+     }
+ 
+     @Override
+     @Transactional
+-    public LeaseContract remeasureLease(Long contractId, LocalDate remeasureDate, BigDecimal newPayment, LocalDate newEndDate, BigDecimal newRate, String actor) {
+-        LeaseContract contract = persistencePort.findContractById(contractId)
+-                .orElseThrow(() -> new IllegalArgumentException("Contract not found: " + contractId));
+-        
+-        if (newPayment != null) contract.setMonthlyPayment(newPayment);
+-        if (newEndDate != null) contract.setEndDate(newEndDate);
+-        if (newRate != null) contract.setDiscountRate(newRate);
+-        
+-        LeaseContract updated = persistencePort.saveContract(contract);
+-        
+-        Map<String, Object> event = new HashMap<>();
+-        event.put("transactionType", "IFRS16_REMEASUREMENT");
+-        event.put("contractId", updated.getId());
+-        event.put("accountingDate", remeasureDate.toString());
+-        event.put("deptCode", updated.getDepartmentCode());
+-        event.put("actor", requireActor(actor));
+-        eventPort.sendAssetEvent(TOPIC, event);
+-        
+-        return updated;
++    public void processMonthlyLeasePayment(LocalDate paymentDate) {
++        if (paymentDate == null) {
++            throw new LeaseValidationException("paymentDate is required");
++        }
++        YearMonth period = YearMonth.from(paymentDate);
++        for (LeaseContract contract : persistencePort.findActiveContracts()) {
++            if (paymentDate.isBefore(contract.getStartDate()) || paymentDate.isAfter(contract.getEndDate())) {
++                continue;
++            }
++            if (contract.isCapitalizedIfrs16Lease()) {
++                processCapitalizedPayment(contract, paymentDate, period);
++            } else if (isContractPaymentDate(contract, paymentDate)) {
++                createExemptLeaseExpense(contract, paymentDate);
++            }
++        }
+     }
+ 
+-    @Override
+-    public Optional<LeaseContract> getLeaseContract(Long id) {
+-        return persistencePort.findContractById(id);
+-    }
++    private void processCapitalizedPayment(
++            LeaseContract contract,
++            LocalDate paymentDate,
++            YearMonth period) {
++        Optional<LeasePaymentSchedule> optionalSchedule =
++                persistencePort.findPaymentScheduleForUpdate(contract.getId(), period);
++        if (optionalSchedule.isEmpty()) {
++            throw new LeaseConflictException(
++                    "Capitalized lease schedule not found; whole-payment expense fallback is forbidden: "
++                            + contract.getId() + "/" + period);
++        }
+ 
+-    @Override
+-    public List<LeaseContract> getAllActiveLeaseContracts() {
+-        return persistencePort.findActiveContracts("ACTIVE");
+-    }
++        LeasePaymentSchedule schedule = optionalSchedule.get();
++        if (!schedule.getPaymentDate().equals(paymentDate)) {
++            return;
++        }
++        if (schedule.getStatus() == LeasePaymentScheduleStatus.SCHEDULED) {
++            // 발생주의 회계를 먼저 수행해야 하며, 이 경우에도 리스료 전체 비용 처리로 전환하지 않는다.
++            return;
++        }
++        if (schedule.getStatus() == LeasePaymentScheduleStatus.PAYMENT_REQUESTED
++                || schedule.getStatus() == LeasePaymentScheduleStatus.PAID) {
++            return;
++        }
+ 
+-    private void processContractMonthlyAccounting(LeaseContract contract, LocalDate processDate, String actor) {
+-        LeasePaymentSchedule schedule = persistencePort.findSchedulesByContract(contract)
+-                .stream()
+-                .filter(s -> s.getPaymentDate().getYear() == processDate.getYear() && s.getPaymentDate().getMonth() == processDate.getMonth())
+-                .findFirst()
+-                .orElse(null);
+-
+-        if (schedule == null || !"SCHEDULED".equals(schedule.getStatus())) return;
+-
+-        RightOfUseAsset rouAsset = persistencePort.findROUAssetByContract(contract)
+-                .orElseThrow(() -> new IllegalStateException("ROU Asset not found for contract: " + contract.getId()));
+-        
+-        BigDecimal depreciationAmount = rouAsset.getDepreciationAmountPerPeriod();
+-        rouAsset.setAccumulatedDepreciation(rouAsset.getAccumulatedDepreciation().add(depreciationAmount));
+-        rouAsset.setCurrentBookValue(rouAsset.getInitialValue().subtract(rouAsset.getAccumulatedDepreciation()));
+-        persistencePort.saveROUAsset(rouAsset);
+-
+-        LeaseLiability leaseLiability = persistencePort.findLiabilityByContract(contract)
+-                .orElseThrow(() -> new IllegalStateException("Lease Liability not found for contract: " + contract.getId()));
+-        
+-        leaseLiability.setCurrentValue(leaseLiability.getCurrentValue().subtract(schedule.getPrincipalPortion()));
+-        persistencePort.saveLiability(leaseLiability);
+-
+-        schedule.setStatus("PAID");
++        createIfrs16LeasePaymentResolution(contract, paymentDate, schedule);
++        schedule.requestPayment();
+         persistencePort.savePaymentSchedule(schedule);
+-
+-        Map<String, Object> event = new HashMap<>();
+-        event.put("transactionType", "IFRS16_MONTHLY_PROCESS");
+-        event.put("contractId", contract.getId());
+-        event.put("depreciationAmount", depreciationAmount);
+-        event.put("interestAmount", schedule.getInterestPortion());
+-        event.put("principalAmount", schedule.getPrincipalPortion());
+-        event.put("totalPayment", schedule.getScheduledPaymentAmount());
+-        event.put("accountingDate", processDate.toString());
+-        event.put("deptCode", contract.getDepartmentCode());
+-        event.put("actor", actor);
+-
+-        eventPort.sendAssetEvent(TOPIC, event);
+     }
+ 
+-    private void generateLeasePaymentSchedule(LeaseContract contract, LeaseLiability leaseLiability) {
+-        List<LeasePaymentSchedule> schedules = new ArrayList<>();
+-        LocalDate currentDate = contract.getStartDate();
+-        BigDecimal remainingLiability = leaseLiability.getInitialValue();
+-        BigDecimal monthlyPayment = contract.getMonthlyPayment();
+-        BigDecimal monthlyDiscountRate = contract.getDiscountRate().divide(new BigDecimal("1200"), 6, RoundingMode.HALF_UP);
+-
+-        while (currentDate.isBefore(contract.getEndDate()) || currentDate.isEqual(contract.getEndDate())) {
+-            LeasePaymentSchedule schedule = new LeasePaymentSchedule();
+-            schedule.setLeaseContract(contract);
+-            schedule.setPaymentDate(currentDate);
+-            schedule.setScheduledPaymentAmount(monthlyPayment);
+-            BigDecimal interestPortion = remainingLiability.multiply(monthlyDiscountRate).setScale(2, RoundingMode.HALF_UP);
+-            BigDecimal principalPortion = monthlyPayment.subtract(interestPortion);
+-            remainingLiability = remainingLiability.subtract(principalPortion);
+-            schedule.setInterestPortion(interestPortion);
+-            schedule.setPrincipalPortion(principalPortion);
+-            schedule.setRemainingLeaseLiability(remainingLiability);
+-            schedule.setStatus("SCHEDULED");
+-            schedules.add(schedule);
+-            currentDate = currentDate.plusMonths(1);
+-        }
+-        persistencePort.savePaymentSchedules(schedules);
+-    }
+-
+-    private void createLeaseExpenditure(LeaseContract contract, LocalDate date) {
+-        LeaseAccountMappingPort.LeasePaymentAccounts accounts = leaseAccountMappingPort.resolvePaymentAccounts(contract);
+-        if (isCapitalizedIfrs16Lease(contract)) {
+-            Optional<LeasePaymentSchedule> schedule = findLeasePaymentScheduleForMonth(contract, date);
+-            if (schedule.isPresent()) {
+-                createIfrs16LeasePaymentResolution(contract, date, schedule.get(), accounts);
+-                return;
+-            }
+-        }
+-
+-        // 단기/소액/스케줄 미확정 리스는 기존 비용 처리 경로를 유지한다.
++    private void createExemptLeaseExpense(LeaseContract contract, LocalDate paymentDate) {
++        LeaseAccountMappingPort.LeasePaymentAccounts accounts =
++                leaseAccountMappingPort.resolvePaymentAccounts(contract);
+         leasePaymentResolutionPort.createLeasePaymentResolution(new LeasePaymentResolutionCommand(
+                 "리스료 지급 " + contract.getContractName(),
+-                date,
+-                date,
++                paymentDate,
++                paymentDate,
+                 contract.getDepartmentCode(),
+-                contract.getExpenseAccountCode(), // 차변: 리스부채 또는 비용 계정
+-                accounts.accountsPayableAccountCode(), // 대변: 미지급금
++                contract.getExpenseAccountCode(),
++                accounts.accountsPayableAccountCode(),
+                 contract.getLessorCode(),
+                 contract.getMonthlyPayment(),
+-                "월 리스료"
+-        ));
+-    }
+-
+-    private boolean isCapitalizedIfrs16Lease(LeaseContract contract) {
+-        return contract.isIfrs16Applicable()
+-                && !contract.isShortTermLease()
+-                && !contract.isLowValueLease();
+-    }
+-
+-    private Optional<LeasePaymentSchedule> findLeasePaymentScheduleForMonth(LeaseContract contract, LocalDate date) {
+-        return persistencePort.findSchedulesByContract(contract).stream()
+-                .filter(schedule -> sameYearMonth(schedule.getPaymentDate(), date))
+-                .filter(schedule -> "SCHEDULED".equals(schedule.getStatus()))
+-                .findFirst();
+-    }
+-
+-    private boolean sameYearMonth(LocalDate left, LocalDate right) {
+-        return left != null
+-                && right != null
+-                && left.getYear() == right.getYear()
+-                && left.getMonth() == right.getMonth();
++                "월 리스료"));
+     }
+ 
+     private void createIfrs16LeasePaymentResolution(
+             LeaseContract contract,
+-            LocalDate date,
+-            LeasePaymentSchedule schedule,
+-            LeaseAccountMappingPort.LeasePaymentAccounts accounts) {
++            LocalDate paymentDate,
++            LeasePaymentSchedule schedule) {
++        LeaseAccountMappingPort.LeasePaymentAccounts accounts =
++                leaseAccountMappingPort.resolvePaymentAccounts(contract);
+         List<LeasePaymentResolutionLineCommand> debitLines = new ArrayList<>();
+         addDebitLine(
+                 debitLines,
+@@ -262,22 +249,161 @@ private void createIfrs16LeasePaymentResolution(
+                 accounts.leaseLiabilityAccountCode(),
+                 schedule.getPrincipalPortion(),
+                 "리스부채 원금 상환");
+-
+         if (debitLines.isEmpty()) {
+-            throw new IllegalStateException("Lease payment schedule has no positive payment portions: "
+-                    + contract.getId());
++            throw new LeaseConflictException("Lease payment has no positive debit portions");
+         }
+ 
++        String sourceId = "LEASE_PAYMENT:" + contract.getId() + ":" + schedule.getAccountingPeriod();
+         leasePaymentResolutionPort.createLeasePaymentResolution(new LeasePaymentResolutionCommand(
+-                "리스료 지급 " + contract.getContractName(),
+-                date,
+-                date,
++                "리스료 지급 " + contract.getContractName() + " [" + sourceId + "]",
++                paymentDate,
++                paymentDate,
+                 contract.getDepartmentCode(),
+                 accounts.accountsPayableAccountCode(),
+                 contract.getLessorCode(),
+                 debitLines));
+     }
+ 
++    @Override
++    @Transactional
++    public LeaseRemeasurementResult remeasureLease(RemeasureLeaseCommand command) {
++        validateRemeasurementCommand(command);
++        String requestKey = command.requestKey().trim();
++        String actor = requireActor(command.actor());
++
++        // 존재 여부를 먼저 확인하면 두 동시 요청이 모두 "없음"을 볼 수 있으므로 키 잠금이 선행된다.
++        persistencePort.lockRemeasurementRequestKey(requestKey);
++        Optional<LeaseRemeasurement> priorRequest =
++                persistencePort.findRemeasurementByRequestKey(requestKey);
++        if (priorRequest.isPresent()) {
++            LeaseRemeasurement existing = priorRequest.get();
++            if (!existing.matches(
++                    command.contractId(),
++                    command.effectiveDate(),
++                    command.newMonthlyPayment(),
++                    command.newEndDate(),
++                    command.newAnnualPercentageRate())) {
++                throw new LeaseConflictException(
++                        "requestKey was already used with different remeasurement inputs");
++            }
++            LeaseContract replayedContract = persistencePort.findContractById(command.contractId())
++                    .orElseThrow(() -> new LeaseNotFoundException(
++                            "Lease contract not found: " + command.contractId()));
++            return new LeaseRemeasurementResult(replayedContract, existing, true);
++        }
++
++        LeaseContract contract = persistencePort.findContractByIdForUpdate(command.contractId())
++                .orElseThrow(() -> new LeaseNotFoundException(
++                        "Lease contract not found: " + command.contractId()));
++        if (!contract.isCapitalizedIfrs16Lease()) {
++            throw new LeaseValidationException("Only a capitalized IFRS 16 lease can be remeasured");
++        }
++
++        LeasePaymentSchedule firstUnpaid = persistencePort
++                .findSchedulesByContractId(contract.getId())
++                .stream()
++                .filter(schedule -> schedule.getStatus() == LeasePaymentScheduleStatus.SCHEDULED)
++                .filter(schedule -> !schedule.getPaymentDate().isBefore(command.effectiveDate()))
++                .min(Comparator.comparing(LeasePaymentSchedule::getPaymentDate))
++                .orElseThrow(() -> new LeaseValidationException(
++                        "No unpaid schedule exists on or after the effective date"));
++        RightOfUseAsset rightOfUseAsset = persistencePort
++                .findRightOfUseAssetByContractIdForUpdate(contract.getId())
++                .orElseThrow(() -> new LeaseNotFoundException(
++                        "ROU asset not found for contract: " + contract.getId()));
++        LeaseLiability liability = persistencePort
++                .findLiabilityByContractIdForUpdate(contract.getId())
++                .orElseThrow(() -> new LeaseNotFoundException(
++                        "Lease liability not found for contract: " + contract.getId()));
++
++        try {
++            LeaseMeasurement measurement = contract.prospectiveMeasurement(
++                    firstUnpaid.getPaymentDate(),
++                    command.newMonthlyPayment(),
++                    command.newEndDate(),
++                    command.newAnnualPercentageRate());
++            BigDecimal priorLiability = liability.getCurrentValue();
++            BigDecimal adjustment = LeasePrecision.money(
++                    measurement.leaseLiability().subtract(priorLiability));
++            rightOfUseAsset.applyRemeasurement(adjustment, measurement.periodCount());
++            liability.applyRemeasurement(measurement.leaseLiability());
++            contract.applyRemeasurement(
++                    command.effectiveDate(),
++                    command.newMonthlyPayment(),
++                    command.newEndDate(),
++                    command.newAnnualPercentageRate());
++
++            LeaseContract savedContract = persistencePort.saveContract(contract);
++            persistencePort.saveRightOfUseAsset(rightOfUseAsset);
++            persistencePort.saveLiability(liability);
++            persistencePort.replaceFutureSchedules(
++                    contract.getId(),
++                    firstUnpaid.getPaymentDate(),
++                    measurement.schedules());
++            LeaseRemeasurement savedRemeasurement = persistencePort.saveRemeasurement(
++                    LeaseRemeasurement.record(
++                            requestKey,
++                            contract.getId(),
++                            command.effectiveDate(),
++                            command.newMonthlyPayment(),
++                            command.newEndDate(),
++                            command.newAnnualPercentageRate(),
++                            priorLiability,
++                            measurement.leaseLiability(),
++                            actor));
++
++            String sourceId = "LEASE_REMEASUREMENT:" + requestKey;
++            Map<String, Object> event = baseEvent(
++                    "IFRS16_REMEASUREMENT",
++                    sourceId,
++                    savedContract,
++                    command.effectiveDate(),
++                    actor);
++            event.put("requestKey", requestKey);
++            event.put("priorLiability", priorLiability);
++            event.put("remeasuredLiability", measurement.leaseLiability());
++            event.put("rouAdjustment", adjustment);
++            event.put("replacementScheduleStart", firstUnpaid.getPaymentDate().toString());
++            eventPort.sendAssetEvent(TOPIC, event);
++            return new LeaseRemeasurementResult(savedContract, savedRemeasurement, false);
++        } catch (LeaseDomainException exception) {
++            throw new LeaseValidationException(exception.getMessage());
++        }
++    }
++
++    @Override
++    @Transactional(readOnly = true)
++    public Optional<LeaseContract> getLeaseContract(Long id) {
++        if (id == null || id <= 0) {
++            throw new LeaseValidationException("Lease contract id must be positive");
++        }
++        return persistencePort.findContractById(id);
++    }
++
++    @Override
++    @Transactional(readOnly = true)
++    public List<LeaseContract> getAllActiveLeaseContracts() {
++        return persistencePort.findActiveContracts();
++    }
++
++    private Map<String, Object> baseEvent(
++            String transactionType,
++            String sourceId,
++            LeaseContract contract,
++            LocalDate accountingDate,
++            String actor) {
++        Map<String, Object> event = new HashMap<>();
++        event.put("eventId", sourceId);
++        event.put("sourceType", "IFRS16_LEASE");
++        event.put("sourceId", sourceId);
++        event.put("transactionType", transactionType);
++        event.put("contractId", contract.getId());
++        event.put("accountingDate", accountingDate.toString());
++        event.put("deptCode", contract.getDepartmentCode());
++        event.put("actor", actor);
++        return event;
++    }
++
+     private void addDebitLine(
+             List<LeasePaymentResolutionLineCommand> debitLines,
+             String accountCode,
+@@ -288,10 +414,38 @@ private void addDebitLine(
+         }
+     }
+ 
++    private boolean isContractPaymentDate(LeaseContract contract, LocalDate date) {
++        return Math.min(contract.getPaymentDay(), date.lengthOfMonth()) == date.getDayOfMonth();
++    }
++
++    private void validateRemeasurementCommand(RemeasureLeaseCommand command) {
++        if (command == null) throw new LeaseValidationException("Remeasurement command is required");
++        requireText(command.requestKey(), "requestKey");
++        if (command.contractId() == null || command.contractId() <= 0) {
++            throw new LeaseValidationException("contractId must be positive");
++        }
++        if (command.effectiveDate() == null
++                || command.newEndDate() == null
++                || command.effectiveDate().isAfter(command.newEndDate())) {
++            throw new LeaseValidationException("Valid effectiveDate and newEndDate are required");
++        }
++        if (command.newMonthlyPayment() == null || command.newMonthlyPayment().signum() <= 0) {
++            throw new LeaseValidationException("newMonthlyPayment must be positive");
++        }
++        if (command.newAnnualPercentageRate() == null
++                || command.newAnnualPercentageRate().signum() < 0) {
++            throw new LeaseValidationException("newAnnualPercentageRate must not be negative");
++        }
++    }
++
+     private String requireActor(String actor) {
+-        if (actor == null || actor.isBlank()) {
+-            throw new IllegalArgumentException("X-User-ID is required for lease accounting audit");
++        return requireText(actor, "actor");
++    }
++
++    private String requireText(String value, String name) {
++        if (value == null || value.isBlank()) {
++            throw new LeaseValidationException(name + " is required");
+         }
+-        return actor.trim();
++        return value.trim();
+     }
+ }
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseNotFoundException.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseNotFoundException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f551dc362217c928ef45cedc11233e5c960eb9e3
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseNotFoundException.java
+@@ -0,0 +1,8 @@
++package com.ho.account.asset.application.service;
++
++public class LeaseNotFoundException extends RuntimeException {
++
++    public LeaseNotFoundException(String message) {
++        super(message);
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseValidationException.java b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseValidationException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f116c56c087f25ef9d12e8503dc8fe04cb8c788d
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/application/service/LeaseValidationException.java
+@@ -0,0 +1,8 @@
++package com.ho.account.asset.application.service;
++
++public class LeaseValidationException extends RuntimeException {
++
++    public LeaseValidationException(String message) {
++        super(message);
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseAccountingState.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseAccountingState.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f020645657f38215136b1037869a462c33cf34cd
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseAccountingState.java
+@@ -0,0 +1,20 @@
++package com.ho.account.asset.domain;
++
++public record LeaseAccountingState(
++        LeaseContract contract,
++        RightOfUseAsset rightOfUseAsset,
++        LeaseLiability liability,
++        LeasePaymentSchedule schedule) {
++
++    public LeaseAccountingState {
++        if (contract == null || rightOfUseAsset == null || liability == null || schedule == null) {
++            throw new LeaseDomainException("Complete lease accounting state is required");
++        }
++        Long contractId = contract.getId();
++        if (!contractId.equals(rightOfUseAsset.getContractId())
++                || !contractId.equals(liability.getContractId())
++                || !contractId.equals(schedule.getContractId())) {
++            throw new LeaseDomainException("Lease accounting state contains mixed contract identities");
++        }
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseAssetStatus.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseAssetStatus.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc5ed379003b7715e14dfbb6f419e7b62aec1141
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseAssetStatus.java
+@@ -0,0 +1,7 @@
++package com.ho.account.asset.domain;
++
++public enum LeaseAssetStatus {
++    ACTIVE,
++    FULLY_DEPRECIATED,
++    TERMINATED
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseContract.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseContract.java
+index ff252902f78c6c9bbe7c5ded671944da747257b1..e866d321465944869c34cc23034d9338e9fb75ad 100644
+--- a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseContract.java
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseContract.java
+@@ -1,69 +1,259 @@
+ package com.ho.account.asset.domain;
+ 
+-import jakarta.persistence.*;
+-import lombok.Getter;
+-import lombok.NoArgsConstructor;
+-import lombok.Setter;
+-
+ import java.math.BigDecimal;
+ import java.time.LocalDate;
++import java.util.Objects;
+ 
+ /**
+- * [DDD(도메인 주도 설계) - Aggregate Root]
+- * 리스 계약(Lease Contract) 엔티티 — IFRS 16 기준에 따른 리스 계약 정보를 관리합니다.
+- * 
+- * 🐣 [초보자를 위한 설명]
+- * 리스는 남의 물건을 빌려 쓰는 것이지만, 회계적으로는 '내 것처럼' 장부에 올리는 복잡한 처리입니다.
+- * 이 클래스는 "매달 낼 리스료는 얼마인지", "이자율은 몇 퍼센트인지"를 기억하고,
+- * 이를 바탕으로 "지금 이 계약을 자산으로 환산하면 얼마짜리인지(사용권자산)"와 
+- * "앞으로 갚아야 할 빚은 얼마인지(리스부채)"를 계산하는 기준이 됩니다.
+- * 타 모듈(Master Data)과는 ID(lessorCode 등) 기반으로 약하게 결합되어 있습니다.
++ * 리스 계약 Aggregate Root.
++ *
++ * <p>계약 상태와 최초 측정액은 서버가 소유한다. 외부 요청은 현금흐름 조건만 전달하며,
++ * 자본화 대상이면 이 Aggregate가 측정 정책을 호출해 ROU와 리스부채의 최초값을 결정한다.</p>
+  */
+-@Entity
+-@Table(name = "lease_contracts")
+-@Getter @Setter
+-@NoArgsConstructor
+-public class LeaseContract {
++public final class LeaseContract {
++
++    private final Long id;
++    private final String contractNo;
++    private final String contractName;
++    private final String lessorCode;
++    private final LocalDate startDate;
++    private LocalDate endDate;
++    private BigDecimal monthlyPayment;
++    private final int paymentDay;
++    private BigDecimal discountRate;
++    private final BigDecimal initialRightOfUseAssetValue;
++    private final BigDecimal initialLeaseLiabilityValue;
++    private LeaseContractStatus status;
++    private final String departmentCode;
++    private final String expenseAccountCode;
++    private final boolean ifrs16Applicable;
++    private final boolean shortTermLease;
++    private final boolean lowValueLease;
+ 
+-    @Id
+-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+-    private Long id;
++    private LeaseContract(
++            Long id,
++            String contractNo,
++            String contractName,
++            String lessorCode,
++            LocalDate startDate,
++            LocalDate endDate,
++            BigDecimal monthlyPayment,
++            int paymentDay,
++            BigDecimal discountRate,
++            BigDecimal initialRightOfUseAssetValue,
++            BigDecimal initialLeaseLiabilityValue,
++            LeaseContractStatus status,
++            String departmentCode,
++            String expenseAccountCode,
++            boolean ifrs16Applicable,
++            boolean shortTermLease,
++            boolean lowValueLease) {
++        this.id = id;
++        this.contractNo = requireText(contractNo, "contractNo");
++        this.contractName = requireText(contractName, "contractName");
++        this.lessorCode = requireText(lessorCode, "lessorCode");
++        this.startDate = Objects.requireNonNull(startDate, "startDate is required");
++        this.endDate = Objects.requireNonNull(endDate, "endDate is required");
++        if (startDate.isAfter(endDate)) {
++            throw new LeaseDomainException("startDate must not be after endDate");
++        }
++        this.monthlyPayment = positiveMoney(monthlyPayment, "monthlyPayment");
++        if (paymentDay < 1 || paymentDay > 31) {
++            throw new LeaseDomainException("paymentDay must be between 1 and 31");
++        }
++        this.paymentDay = paymentDay;
++        this.discountRate = validRate(discountRate);
++        this.initialRightOfUseAssetValue = nonNegativeMoney(initialRightOfUseAssetValue, "initialRightOfUseAssetValue");
++        this.initialLeaseLiabilityValue = nonNegativeMoney(initialLeaseLiabilityValue, "initialLeaseLiabilityValue");
++        this.status = Objects.requireNonNull(status, "status is required");
++        this.departmentCode = requireText(departmentCode, "departmentCode");
++        this.expenseAccountCode = requireText(expenseAccountCode, "expenseAccountCode");
++        this.ifrs16Applicable = ifrs16Applicable;
++        this.shortTermLease = shortTermLease;
++        this.lowValueLease = lowValueLease;
++        if (!isCapitalizedIfrs16Lease()
++                && (this.initialRightOfUseAssetValue.signum() != 0 || this.initialLeaseLiabilityValue.signum() != 0)) {
++            throw new LeaseDomainException("Exempt leases must not carry capitalized initial balances");
++        }
++    }
+ 
+-    @Column(nullable = false, unique = true)
+-    private String contractNo;
++    public static LeaseContract create(
++            String contractNo,
++            String contractName,
++            String lessorCode,
++            LocalDate startDate,
++            LocalDate endDate,
++            BigDecimal monthlyPayment,
++            int paymentDay,
++            BigDecimal annualPercentageRate,
++            String departmentCode,
++            String expenseAccountCode,
++            boolean ifrs16Applicable,
++            boolean shortTermLease,
++            boolean lowValueLease) {
++        boolean capitalized = ifrs16Applicable && !shortTermLease && !lowValueLease;
++        LeaseMeasurement measurement = capitalized
++                ? LeaseMeasurementPolicy.measure(
++                        null, startDate, endDate, monthlyPayment, paymentDay, annualPercentageRate)
++                : null;
++        BigDecimal initialValue = measurement == null ? BigDecimal.ZERO : measurement.leaseLiability();
++        return new LeaseContract(
++                null,
++                contractNo,
++                contractName,
++                lessorCode,
++                startDate,
++                endDate,
++                monthlyPayment,
++                paymentDay,
++                annualPercentageRate,
++                initialValue,
++                initialValue,
++                LeaseContractStatus.ACTIVE,
++                departmentCode,
++                expenseAccountCode,
++                ifrs16Applicable,
++                shortTermLease,
++                lowValueLease);
++    }
+ 
+-    @Column(nullable = false)
+-    private String contractName;
++    public static LeaseContract restore(
++            Long id,
++            String contractNo,
++            String contractName,
++            String lessorCode,
++            LocalDate startDate,
++            LocalDate endDate,
++            BigDecimal monthlyPayment,
++            int paymentDay,
++            BigDecimal annualPercentageRate,
++            BigDecimal initialRightOfUseAssetValue,
++            BigDecimal initialLeaseLiabilityValue,
++            LeaseContractStatus status,
++            String departmentCode,
++            String expenseAccountCode,
++            boolean ifrs16Applicable,
++            boolean shortTermLease,
++            boolean lowValueLease) {
++        if (id == null || id <= 0) {
++            throw new LeaseDomainException("Persisted lease contract id must be positive");
++        }
++        return new LeaseContract(
++                id,
++                contractNo,
++                contractName,
++                lessorCode,
++                startDate,
++                endDate,
++                monthlyPayment,
++                paymentDay,
++                annualPercentageRate,
++                initialRightOfUseAssetValue,
++                initialLeaseLiabilityValue,
++                status,
++                departmentCode,
++                expenseAccountCode,
++                ifrs16Applicable,
++                shortTermLease,
++                lowValueLease);
++    }
+ 
+-    @Column(name = "lessor_code", length = 20)
+-    private String lessorCode;
++    public LeaseMeasurement initialMeasurement() {
++        if (!isCapitalizedIfrs16Lease()) {
++            throw new LeaseDomainException("Exempt lease does not have a capitalized measurement");
++        }
++        return LeaseMeasurementPolicy.measure(id, startDate, endDate, monthlyPayment, paymentDay, discountRate);
++    }
+ 
+-    @Column(nullable = false)
+-    private LocalDate startDate;
++    public LeaseMeasurement prospectiveMeasurement(
++            LocalDate effectiveDate,
++            BigDecimal newMonthlyPayment,
++            LocalDate newEndDate,
++            BigDecimal newAnnualPercentageRate) {
++        requireActive();
++        return LeaseMeasurementPolicy.measure(
++                id,
++                Objects.requireNonNull(effectiveDate, "effectiveDate is required"),
++                Objects.requireNonNull(newEndDate, "newEndDate is required"),
++                positiveMoney(newMonthlyPayment, "newMonthlyPayment"),
++                paymentDay,
++                validRate(newAnnualPercentageRate));
++    }
+ 
+-    @Column(nullable = false)
+-    private LocalDate endDate;
++    public void applyRemeasurement(
++            LocalDate effectiveDate,
++            BigDecimal newMonthlyPayment,
++            LocalDate newEndDate,
++            BigDecimal newAnnualPercentageRate) {
++        requireActive();
++        if (effectiveDate == null || effectiveDate.isBefore(startDate) || effectiveDate.isAfter(newEndDate)) {
++            throw new LeaseDomainException("effectiveDate must be within the remeasured lease term");
++        }
++        monthlyPayment = positiveMoney(newMonthlyPayment, "newMonthlyPayment");
++        endDate = Objects.requireNonNull(newEndDate, "newEndDate is required");
++        discountRate = validRate(newAnnualPercentageRate);
++        status = LeaseContractStatus.MODIFIED;
++    }
+ 
+-    @Column(nullable = false)
+-    private BigDecimal monthlyPayment;
++    public boolean isCapitalizedIfrs16Lease() {
++        return ifrs16Applicable && !shortTermLease && !lowValueLease;
++    }
+ 
+-    private int paymentDay;
++    public boolean isActive() {
++        return status == LeaseContractStatus.ACTIVE || status == LeaseContractStatus.MODIFIED;
++    }
+ 
+-    @Column(nullable = false)
+-    private BigDecimal discountRate; // 증분차입이자율
++    private void requireActive() {
++        if (!isActive()) {
++            throw new LeaseDomainException("Lease contract is not active");
++        }
++    }
+ 
+-    private BigDecimal initialRightOfUseAssetValue; // 초기 사용권자산 PV
+-    private BigDecimal initialLeaseLiabilityValue; // 초기 리스부채 PV
++    public Long getId() { return id; }
++    public String getContractNo() { return contractNo; }
++    public String getContractName() { return contractName; }
++    public String getLessorCode() { return lessorCode; }
++    public LocalDate getStartDate() { return startDate; }
++    public LocalDate getEndDate() { return endDate; }
++    public BigDecimal getMonthlyPayment() { return monthlyPayment; }
++    public int getPaymentDay() { return paymentDay; }
++    public BigDecimal getDiscountRate() { return discountRate; }
++    public BigDecimal getInitialRightOfUseAssetValue() { return initialRightOfUseAssetValue; }
++    public BigDecimal getInitialLeaseLiabilityValue() { return initialLeaseLiabilityValue; }
++    public LeaseContractStatus getStatus() { return status; }
++    public String getDepartmentCode() { return departmentCode; }
++    public String getExpenseAccountCode() { return expenseAccountCode; }
++    public boolean isIfrs16Applicable() { return ifrs16Applicable; }
++    public boolean isShortTermLease() { return shortTermLease; }
++    public boolean isLowValueLease() { return lowValueLease; }
+ 
+-    private String status; // ACTIVE, TERMINATED, MODIFIED
++    private static String requireText(String value, String name) {
++        if (value == null || value.isBlank()) {
++            throw new LeaseDomainException(name + " is required");
++        }
++        return value.trim();
++    }
+ 
+-    @Column(name = "dept_code", length = 20)
+-    private String departmentCode;
++    private static BigDecimal positiveMoney(BigDecimal value, String name) {
++        BigDecimal normalized = LeasePrecision.money(value);
++        if (normalized.signum() <= 0) {
++            throw new LeaseDomainException(name + " must be positive");
++        }
++        return normalized;
++    }
+ 
+-    @Column(name = "expense_account_code", length = 20)
+-    private String expenseAccountCode;
++    private static BigDecimal nonNegativeMoney(BigDecimal value, String name) {
++        BigDecimal normalized = LeasePrecision.money(value);
++        if (normalized.signum() < 0) {
++            throw new LeaseDomainException(name + " must not be negative");
++        }
++        return normalized;
++    }
+ 
+-    private boolean ifrs16Applicable = true;
+-    private boolean shortTermLease = false;
+-    private boolean lowValueLease = false;
++    private static BigDecimal validRate(BigDecimal value) {
++        if (value == null || value.signum() < 0 || value.compareTo(new BigDecimal("100")) > 0) {
++            throw new LeaseDomainException("annualPercentageRate must be between 0 and 100 percent");
++        }
++        return value.stripTrailingZeros();
++    }
+ }
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseContractStatus.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseContractStatus.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ab14f0a1dd9001257b95f44c14fa50c000d6bd13
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseContractStatus.java
+@@ -0,0 +1,7 @@
++package com.ho.account.asset.domain;
++
++public enum LeaseContractStatus {
++    ACTIVE,
++    MODIFIED,
++    TERMINATED
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseDomainException.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseDomainException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c0a73c56b13fd5cdb5e44da6912d39ec2d75ec21
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseDomainException.java
+@@ -0,0 +1,8 @@
++package com.ho.account.asset.domain;
++
++public class LeaseDomainException extends RuntimeException {
++
++    public LeaseDomainException(String message) {
++        super(message);
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseLiability.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseLiability.java
+index d8275bf71cbbc9ddb11307c89a2e2cd9cdf0952c..4c69719b4cb8b9c2509ffdbce82f4c81cb715fe3 100644
+--- a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseLiability.java
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseLiability.java
+@@ -1,113 +1,122 @@
+ package com.ho.account.asset.domain;
+ 
+-import jakarta.persistence.*;
+ import java.math.BigDecimal;
+ import java.time.LocalDate;
+ import java.time.LocalDateTime;
+-
+-/**
+- * IFRS 16 에 따라 인식되는 리스부채 엔티티.
+- * 리스 계약과 1:1 관계를 가집니다.
+- */
+-@Entity
+-@Table(name = "lease_liabilities")
+-public class LeaseLiability {
+-
+-    @Id
+-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+-    private Long id;
+-
+-    @OneToOne(fetch = FetchType.LAZY)
+-    @JoinColumn(name = "lease_contract_id", nullable = false, unique = true)
+-    private LeaseContract leaseContract; // 관련 리스 계약
+-
+-    @Column(nullable = false)
+-    private LocalDate recognitionDate; // 리스부채 인식일
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal initialValue; // 최초 인식 가액
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal currentValue; // 현재 리스부채 잔액 (원금)
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal accumulatedInterestExpense; // 누적 이자 비용
+-
+-    @Column(length = 20)
+-    private String status; // ACTIVE, SETTLED, TERMINATED
+-
+-    @Column(updatable = false)
+-    private LocalDateTime createdAt;
+-
+-    @PrePersist
+-    protected void onCreate() {
+-        createdAt = LocalDateTime.now();
+-        if (status == null)
+-            status = "ACTIVE";
+-    }
+-
+-    // Getter 및 Setter
+-    public Long getId() {
+-        return id;
+-    }
+-
+-    public void setId(Long id) {
++import java.util.Objects;
++
++public final class LeaseLiability {
++
++    private final Long id;
++    private final Long contractId;
++    private final LocalDate recognitionDate;
++    private final BigDecimal initialValue;
++    private BigDecimal currentValue;
++    private BigDecimal accumulatedInterestExpense;
++    private LeaseLiabilityStatus status;
++    private final LocalDateTime createdAt;
++
++    private LeaseLiability(
++            Long id,
++            Long contractId,
++            LocalDate recognitionDate,
++            BigDecimal initialValue,
++            BigDecimal currentValue,
++            BigDecimal accumulatedInterestExpense,
++            LeaseLiabilityStatus status,
++            LocalDateTime createdAt) {
++        if (contractId == null || contractId <= 0) {
++            throw new LeaseDomainException("contractId must be positive");
++        }
+         this.id = id;
++        this.contractId = contractId;
++        this.recognitionDate = Objects.requireNonNull(recognitionDate, "recognitionDate is required");
++        this.initialValue = positiveMoney(initialValue, "initialValue");
++        this.currentValue = nonNegativeMoney(currentValue, "currentValue");
++        this.accumulatedInterestExpense =
++                nonNegativeMoney(accumulatedInterestExpense, "accumulatedInterestExpense");
++        this.status = Objects.requireNonNull(status, "status is required");
++        this.createdAt = createdAt;
+     }
+ 
+-    public LeaseContract getLeaseContract() {
+-        return leaseContract;
+-    }
+-
+-    public void setLeaseContract(LeaseContract leaseContract) {
+-        this.leaseContract = leaseContract;
+-    }
+-
+-    public LocalDate getRecognitionDate() {
+-        return recognitionDate;
+-    }
+-
+-    public void setRecognitionDate(LocalDate recognitionDate) {
+-        this.recognitionDate = recognitionDate;
+-    }
+-
+-    public BigDecimal getInitialValue() {
+-        return initialValue;
+-    }
+-
+-    public void setInitialValue(BigDecimal initialValue) {
+-        this.initialValue = initialValue;
+-    }
+-
+-    public BigDecimal getCurrentValue() {
+-        return currentValue;
+-    }
+-
+-    public void setCurrentValue(BigDecimal currentValue) {
+-        this.currentValue = currentValue;
+-    }
+-
+-    public BigDecimal getAccumulatedInterestExpense() {
+-        return accumulatedInterestExpense;
+-    }
+-
+-    public void setAccumulatedInterestExpense(BigDecimal accumulatedInterestExpense) {
+-        this.accumulatedInterestExpense = accumulatedInterestExpense;
+-    }
+-
+-    public String getStatus() {
+-        return status;
+-    }
+-
+-    public void setStatus(String status) {
+-        this.status = status;
+-    }
+-
+-    public LocalDateTime getCreatedAt() {
+-        return createdAt;
+-    }
+-
+-    public void setCreatedAt(LocalDateTime createdAt) {
+-        this.createdAt = createdAt;
++    public static LeaseLiability recognize(
++            Long contractId,
++            LocalDate recognitionDate,
++            BigDecimal initialValue) {
++        BigDecimal value = positiveMoney(initialValue, "initialValue");
++        return new LeaseLiability(
++                null,
++                contractId,
++                recognitionDate,
++                value,
++                value,
++                BigDecimal.ZERO,
++                LeaseLiabilityStatus.ACTIVE,
++                null);
++    }
++
++    public static LeaseLiability restore(
++            Long id,
++            Long contractId,
++            LocalDate recognitionDate,
++            BigDecimal initialValue,
++            BigDecimal currentValue,
++            BigDecimal accumulatedInterestExpense,
++            LeaseLiabilityStatus status,
++            LocalDateTime createdAt) {
++        return new LeaseLiability(
++                id,
++                contractId,
++                recognitionDate,
++                initialValue,
++                currentValue,
++                accumulatedInterestExpense,
++                status,
++                createdAt);
++    }
++
++    public void account(LeasePaymentSchedule schedule) {
++        if (status != LeaseLiabilityStatus.ACTIVE) {
++            throw new LeaseDomainException("Lease liability is not active");
++        }
++        if (!contractId.equals(schedule.getContractId())) {
++            throw new LeaseDomainException("Schedule belongs to another lease contract");
++        }
++        if (schedule.getStatus() != LeasePaymentScheduleStatus.SCHEDULED) {
++            throw new LeaseDomainException("Only a scheduled payment can be accounted");
++        }
++        currentValue = schedule.getRemainingLeaseLiability();
++        accumulatedInterestExpense = LeasePrecision.money(
++                accumulatedInterestExpense.add(schedule.getInterestPortion()));
++        if (currentValue.signum() == 0) {
++            status = LeaseLiabilityStatus.SETTLED;
++        }
++    }
++
++    public void applyRemeasurement(BigDecimal newCurrentValue) {
++        BigDecimal value = positiveMoney(newCurrentValue, "newCurrentValue");
++        currentValue = value;
++        status = LeaseLiabilityStatus.ACTIVE;
++    }
++
++    public Long getId() { return id; }
++    public Long getContractId() { return contractId; }
++    public LocalDate getRecognitionDate() { return recognitionDate; }
++    public BigDecimal getInitialValue() { return initialValue; }
++    public BigDecimal getCurrentValue() { return currentValue; }
++    public BigDecimal getAccumulatedInterestExpense() { return accumulatedInterestExpense; }
++    public LeaseLiabilityStatus getStatus() { return status; }
++    public LocalDateTime getCreatedAt() { return createdAt; }
++
++    private static BigDecimal positiveMoney(BigDecimal value, String name) {
++        BigDecimal result = LeasePrecision.money(value);
++        if (result.signum() <= 0) throw new LeaseDomainException(name + " must be positive");
++        return result;
++    }
++
++    private static BigDecimal nonNegativeMoney(BigDecimal value, String name) {
++        BigDecimal result = LeasePrecision.money(value);
++        if (result.signum() < 0) throw new LeaseDomainException(name + " must not be negative");
++        return result;
+     }
+ }
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseLiabilityStatus.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseLiabilityStatus.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..81e2b8785d0344b368b0f616cd1ce467ad38ef8e
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseLiabilityStatus.java
+@@ -0,0 +1,7 @@
++package com.ho.account.asset.domain;
++
++public enum LeaseLiabilityStatus {
++    ACTIVE,
++    SETTLED,
++    TERMINATED
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseMeasurement.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseMeasurement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..90ba996b58ab98f8c7dab9b2837a462d73723825
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseMeasurement.java
+@@ -0,0 +1,23 @@
++package com.ho.account.asset.domain;
++
++import java.math.BigDecimal;
++import java.util.List;
++
++public record LeaseMeasurement(
++        BigDecimal leaseLiability,
++        BigDecimal rightOfUseAsset,
++        List<LeasePaymentSchedule> schedules) {
++
++    public LeaseMeasurement {
++        leaseLiability = LeasePrecision.money(leaseLiability);
++        rightOfUseAsset = LeasePrecision.money(rightOfUseAsset);
++        schedules = List.copyOf(schedules);
++        if (leaseLiability.signum() <= 0 || rightOfUseAsset.signum() <= 0 || schedules.isEmpty()) {
++            throw new LeaseDomainException("Capitalized lease measurement must contain positive balances and schedules");
++        }
++    }
++
++    public int periodCount() {
++        return schedules.size();
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseMeasurementPolicy.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseMeasurementPolicy.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..456e224154826352752a2ad526a3e46f781c4ef9
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseMeasurementPolicy.java
+@@ -0,0 +1,157 @@
++package com.ho.account.asset.domain;
++
++import java.math.BigDecimal;
++import java.time.LocalDate;
++import java.time.YearMonth;
++import java.util.ArrayList;
++import java.util.List;
++
++/**
++ * 현재 범위에서 지원하는 IFRS 16 고정 월납 측정 정책.
++ *
++ * <ul>
++ *   <li>지급은 후급이며 첫 지급일은 시작일 이후 최초의 계약 지급일이다.</li>
++ *   <li>29~31일은 해당 월의 말일로 보정한다.</li>
++ *   <li>연 이율은 명목 퍼센트이고 월 이율은 12로 나눈다. 부분월 일할 계산은 하지 않는다.</li>
++ *   <li>ROU 최초값은 선급금/인센티브/직접원가가 없는 현재 범위에서 리스부채 PV와 같다.</li>
++ * </ul>
++ */
++public final class LeaseMeasurementPolicy {
++
++    private static final BigDecimal PERCENT_TO_MONTHLY_DIVISOR = new BigDecimal("1200");
++
++    private LeaseMeasurementPolicy() {
++    }
++
++    public static LeaseMeasurement measure(
++            Long contractId,
++            LocalDate measurementDate,
++            LocalDate endDate,
++            BigDecimal monthlyPayment,
++            int paymentDay,
++            BigDecimal annualPercentageRate) {
++        validate(measurementDate, endDate, monthlyPayment, paymentDay, annualPercentageRate);
++
++        List<LocalDate> paymentDates = paymentDates(measurementDate, endDate, paymentDay);
++        if (paymentDates.isEmpty()) {
++            throw new LeaseDomainException("Lease term must contain at least one payment date");
++        }
++
++        BigDecimal payment = LeasePrecision.money(monthlyPayment);
++        BigDecimal monthlyRate = annualPercentageRate.divide(
++                PERCENT_TO_MONTHLY_DIVISOR,
++                LeasePrecision.CALCULATION_SCALE,
++                LeasePrecision.ROUNDING_MODE);
++        BigDecimal presentValue = presentValue(payment, monthlyRate, paymentDates.size());
++        List<LeasePaymentSchedule> schedules = amortizationSchedule(
++                contractId,
++                paymentDates,
++                payment,
++                monthlyRate,
++                presentValue);
++        return new LeaseMeasurement(presentValue, presentValue, schedules);
++    }
++
++    public static List<LocalDate> paymentDates(LocalDate startDate, LocalDate endDate, int paymentDay) {
++        if (startDate == null || endDate == null || startDate.isAfter(endDate)) {
++            throw new LeaseDomainException("Valid lease start and end dates are required");
++        }
++        if (paymentDay < 1 || paymentDay > 31) {
++            throw new LeaseDomainException("paymentDay must be between 1 and 31");
++        }
++
++        List<LocalDate> dates = new ArrayList<>();
++        YearMonth month = YearMonth.from(startDate);
++        YearMonth lastMonth = YearMonth.from(endDate);
++        while (!month.isAfter(lastMonth)) {
++            LocalDate candidate = month.atDay(Math.min(paymentDay, month.lengthOfMonth()));
++            if (!candidate.isBefore(startDate) && !candidate.isAfter(endDate)) {
++                dates.add(candidate);
++            }
++            month = month.plusMonths(1);
++        }
++        return List.copyOf(dates);
++    }
++
++    private static BigDecimal presentValue(BigDecimal payment, BigDecimal monthlyRate, int periods) {
++        if (monthlyRate.signum() == 0) {
++            return LeasePrecision.money(payment.multiply(BigDecimal.valueOf(periods)));
++        }
++
++        BigDecimal discountFactor = BigDecimal.ONE;
++        BigDecimal onePlusRate = BigDecimal.ONE.add(monthlyRate);
++        BigDecimal value = BigDecimal.ZERO;
++        for (int period = 1; period <= periods; period++) {
++            discountFactor = discountFactor.multiply(onePlusRate);
++            value = value.add(payment.divide(
++                    discountFactor,
++                    LeasePrecision.CALCULATION_SCALE,
++                    LeasePrecision.ROUNDING_MODE));
++        }
++        return LeasePrecision.money(value);
++    }
++
++    private static List<LeasePaymentSchedule> amortizationSchedule(
++            Long contractId,
++            List<LocalDate> paymentDates,
++            BigDecimal regularPayment,
++            BigDecimal monthlyRate,
++            BigDecimal presentValue) {
++        List<LeasePaymentSchedule> schedules = new ArrayList<>();
++        BigDecimal openingLiability = presentValue;
++
++        for (int index = 0; index < paymentDates.size(); index++) {
++            boolean finalPeriod = index == paymentDates.size() - 1;
++            BigDecimal interest = LeasePrecision.money(openingLiability.multiply(monthlyRate));
++            BigDecimal principal;
++            BigDecimal payment;
++            BigDecimal remaining;
++
++            if (finalPeriod) {
++                // 앞 회차 반올림 차이는 마지막 원금과 지급액을 조정하여 정확히 0으로 끝낸다.
++                principal = openingLiability;
++                payment = LeasePrecision.money(principal.add(interest));
++                remaining = LeasePrecision.money(BigDecimal.ZERO);
++            } else {
++                payment = regularPayment;
++                principal = LeasePrecision.money(payment.subtract(interest));
++                if (principal.signum() <= 0 || principal.compareTo(openingLiability) >= 0) {
++                    throw new LeaseDomainException("Payment and rate do not produce a valid amortization schedule");
++                }
++                remaining = LeasePrecision.money(openingLiability.subtract(principal));
++            }
++
++            schedules.add(LeasePaymentSchedule.scheduled(
++                    contractId,
++                    index + 1,
++                    paymentDates.get(index),
++                    payment,
++                    interest,
++                    principal,
++                    remaining));
++            openingLiability = remaining;
++        }
++        return List.copyOf(schedules);
++    }
++
++    private static void validate(
++            LocalDate measurementDate,
++            LocalDate endDate,
++            BigDecimal monthlyPayment,
++            int paymentDay,
++            BigDecimal annualPercentageRate) {
++        if (measurementDate == null || endDate == null || measurementDate.isAfter(endDate)) {
++            throw new LeaseDomainException("measurementDate must not be after endDate");
++        }
++        if (monthlyPayment == null || monthlyPayment.signum() <= 0) {
++            throw new LeaseDomainException("monthlyPayment must be positive");
++        }
++        if (paymentDay < 1 || paymentDay > 31) {
++            throw new LeaseDomainException("paymentDay must be between 1 and 31");
++        }
++        if (annualPercentageRate == null || annualPercentageRate.signum() < 0
++                || annualPercentageRate.compareTo(new BigDecimal("100")) > 0) {
++            throw new LeaseDomainException("annualPercentageRate must be between 0 and 100 percent");
++        }
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePaymentSchedule.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePaymentSchedule.java
+index f817047f467ff5da70c65ae1839ec7cb5daa35bc..864176c929b6c3a4de7449ee13dbb0e02eab7bea 100644
+--- a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePaymentSchedule.java
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePaymentSchedule.java
+@@ -1,136 +1,228 @@
+ package com.ho.account.asset.domain;
+ 
+-import jakarta.persistence.*;
+ import java.math.BigDecimal;
+ import java.time.LocalDate;
+ import java.time.LocalDateTime;
++import java.time.YearMonth;
++import java.util.Objects;
+ 
+ /**
+- * IFRS 16 리스 계약에 대한 상환 스케줄 엔티티.
+- * 각 리스료 지급 건별로 이자 비용, 원금 상환액, 잔여 리스부채를 기록합니다.
+- * 리스 계약과 N:1 관계를 가집니다.
++ * 한 회차의 리스 현금흐름과 상태 전이를 보유한다.
++ *
++ * <p>ACCOUNTED는 발생주의 회계가 끝났다는 뜻이고 PAID는 실제 지급 완료를 뜻한다.
++ * 둘을 분리하여 월 회계를 먼저 실행해도 리스료 전체가 비용으로 잘못 처리되지 않게 한다.</p>
+  */
+-@Entity
+-@Table(name = "lease_payment_schedules")
+-public class LeasePaymentSchedule {
+-
+-    @Id
+-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+-    private Long id;
+-
+-    @ManyToOne(fetch = FetchType.LAZY)
+-    @JoinColumn(name = "lease_contract_id", nullable = false)
+-    private LeaseContract leaseContract; // 관련 리스 계약
+-
+-    @Column(nullable = false)
+-    private LocalDate paymentDate; // 리스료 지급 예정일
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal scheduledPaymentAmount; // 예정된 리스료 지급액
+-
+-    @Column(precision = 19, scale = 2)
+-    private BigDecimal actualPaymentAmount; // 실제 지급된 리스료 (변경/재측정 시 달라질 수 있음)
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal interestPortion; // 이자 비용 부분
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal principalPortion; // 원금 상환 부분
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal remainingLeaseLiability; // 해당 회차 지급 후 잔여 리스부채
+-
+-    @Column(length = 20)
+-    private String status; // SCHEDULED, PAID, CANCELLED, ADJUSTED
+-
+-    @Column(updatable = false)
+-    private LocalDateTime createdAt;
++public final class LeasePaymentSchedule {
++
++    private final Long id;
++    private final Long contractId;
++    private final int sequence;
++    private final LocalDate paymentDate;
++    private final BigDecimal scheduledPaymentAmount;
++    private BigDecimal actualPaymentAmount;
++    private final BigDecimal interestPortion;
++    private final BigDecimal principalPortion;
++    private final BigDecimal remainingLeaseLiability;
++    private LeasePaymentScheduleStatus status;
++    private final LocalDateTime createdAt;
++
++    private LeasePaymentSchedule(
++            Long id,
++            Long contractId,
++            int sequence,
++            LocalDate paymentDate,
++            BigDecimal scheduledPaymentAmount,
++            BigDecimal actualPaymentAmount,
++            BigDecimal interestPortion,
++            BigDecimal principalPortion,
++            BigDecimal remainingLeaseLiability,
++            LeasePaymentScheduleStatus status,
++            LocalDateTime createdAt) {
++        if (contractId != null && contractId <= 0) {
++            throw new LeaseDomainException("contractId must be positive");
++        }
++        if (sequence <= 0) {
++            throw new LeaseDomainException("schedule sequence must be positive");
++        }
++        this.id = id;
++        this.contractId = contractId;
++        this.sequence = sequence;
++        this.paymentDate = Objects.requireNonNull(paymentDate, "paymentDate is required");
++        this.scheduledPaymentAmount = positiveMoney(scheduledPaymentAmount, "scheduledPaymentAmount");
++        this.actualPaymentAmount = actualPaymentAmount == null ? null : nonNegativeMoney(actualPaymentAmount, "actualPaymentAmount");
++        this.interestPortion = nonNegativeMoney(interestPortion, "interestPortion");
++        this.principalPortion = positiveMoney(principalPortion, "principalPortion");
++        this.remainingLeaseLiability = nonNegativeMoney(remainingLeaseLiability, "remainingLeaseLiability");
++        if (this.interestPortion.add(this.principalPortion).compareTo(this.scheduledPaymentAmount) != 0) {
++            throw new LeaseDomainException("Interest plus principal must equal scheduled payment");
++        }
++        this.status = Objects.requireNonNull(status, "status is required");
++        this.createdAt = createdAt;
++    }
+ 
+-    @PrePersist
+-    protected void onCreate() {
+-        createdAt = LocalDateTime.now();
+-        if (status == null)
+-            status = "SCHEDULED";
++    public static LeasePaymentSchedule scheduled(
++            Long contractId,
++            int sequence,
++            LocalDate paymentDate,
++            BigDecimal scheduledPaymentAmount,
++            BigDecimal interestPortion,
++            BigDecimal principalPortion,
++            BigDecimal remainingLeaseLiability) {
++        return new LeasePaymentSchedule(
++                null,
++                contractId,
++                sequence,
++                paymentDate,
++                scheduledPaymentAmount,
++                null,
++                interestPortion,
++                principalPortion,
++                remainingLeaseLiability,
++                LeasePaymentScheduleStatus.SCHEDULED,
++                null);
++    }
++
++    public static LeasePaymentSchedule restore(
++            Long id,
++            Long contractId,
++            int sequence,
++            LocalDate paymentDate,
++            BigDecimal scheduledPaymentAmount,
++            BigDecimal actualPaymentAmount,
++            BigDecimal interestPortion,
++            BigDecimal principalPortion,
++            BigDecimal remainingLeaseLiability,
++            LeasePaymentScheduleStatus status,
++            LocalDateTime createdAt) {
++        return new LeasePaymentSchedule(
++                id,
++                contractId,
++                sequence,
++                paymentDate,
++                scheduledPaymentAmount,
++                actualPaymentAmount,
++                interestPortion,
++                principalPortion,
++                remainingLeaseLiability,
++                status,
++                createdAt);
++    }
++
++    public LeasePaymentSchedule withContractId(Long persistedContractId) {
++        if (contractId != null && !contractId.equals(persistedContractId)) {
++            throw new LeaseDomainException("Schedule already belongs to another contract");
++        }
++        return new LeasePaymentSchedule(
++                id,
++                persistedContractId,
++                sequence,
++                paymentDate,
++                scheduledPaymentAmount,
++                actualPaymentAmount,
++                interestPortion,
++                principalPortion,
++                remainingLeaseLiability,
++                status,
++                createdAt);
++    }
++
++    public boolean account() {
++        if (status != LeasePaymentScheduleStatus.SCHEDULED) {
++            return false;
++        }
++        status = LeasePaymentScheduleStatus.ACCOUNTED;
++        return true;
++    }
++
++    public boolean requestPayment() {
++        if (status == LeasePaymentScheduleStatus.PAYMENT_REQUESTED
++                || status == LeasePaymentScheduleStatus.PAID) {
++            return false;
++        }
++        if (status != LeasePaymentScheduleStatus.ACCOUNTED) {
++            throw new LeaseDomainException("Capitalized lease payment requires an accounted schedule");
++        }
++        status = LeasePaymentScheduleStatus.PAYMENT_REQUESTED;
++        return true;
++    }
++
++    public boolean markPaid(BigDecimal actualPaymentAmount) {
++        if (status == LeasePaymentScheduleStatus.PAID) {
++            return false;
++        }
++        if (status != LeasePaymentScheduleStatus.PAYMENT_REQUESTED) {
++            throw new LeaseDomainException("Only a requested lease payment can be marked paid");
++        }
++        this.actualPaymentAmount = positiveMoney(actualPaymentAmount, "actualPaymentAmount");
++        status = LeasePaymentScheduleStatus.PAID;
++        return true;
++    }
++
++    public boolean isAccountedHistory() {
++        return status != LeasePaymentScheduleStatus.SCHEDULED;
++    }
++
++    public YearMonth getAccountingPeriod() {
++        return YearMonth.from(paymentDate);
+     }
+ 
+-    // Getter 및 Setter
+     public Long getId() {
+         return id;
+     }
+ 
+-    public void setId(Long id) {
+-        this.id = id;
+-    }
+-
+-    public LeaseContract getLeaseContract() {
+-        return leaseContract;
++    public Long getContractId() {
++        return contractId;
+     }
+ 
+-    public void setLeaseContract(LeaseContract leaseContract) {
+-        this.leaseContract = leaseContract;
++    public int getSequence() {
++        return sequence;
+     }
+ 
+     public LocalDate getPaymentDate() {
+         return paymentDate;
+     }
+ 
+-    public void setPaymentDate(LocalDate paymentDate) {
+-        this.paymentDate = paymentDate;
+-    }
+-
+     public BigDecimal getScheduledPaymentAmount() {
+         return scheduledPaymentAmount;
+     }
+ 
+-    public void setScheduledPaymentAmount(BigDecimal scheduledPaymentAmount) {
+-        this.scheduledPaymentAmount = scheduledPaymentAmount;
+-    }
+-
+     public BigDecimal getActualPaymentAmount() {
+         return actualPaymentAmount;
+     }
+ 
+-    public void setActualPaymentAmount(BigDecimal actualPaymentAmount) {
+-        this.actualPaymentAmount = actualPaymentAmount;
+-    }
+-
+     public BigDecimal getInterestPortion() {
+         return interestPortion;
+     }
+ 
+-    public void setInterestPortion(BigDecimal interestPortion) {
+-        this.interestPortion = interestPortion;
+-    }
+-
+     public BigDecimal getPrincipalPortion() {
+         return principalPortion;
+     }
+ 
+-    public void setPrincipalPortion(BigDecimal principalPortion) {
+-        this.principalPortion = principalPortion;
+-    }
+-
+     public BigDecimal getRemainingLeaseLiability() {
+         return remainingLeaseLiability;
+     }
+ 
+-    public void setRemainingLeaseLiability(BigDecimal remainingLeaseLiability) {
+-        this.remainingLeaseLiability = remainingLeaseLiability;
+-    }
+-
+-    public String getStatus() {
++    public LeasePaymentScheduleStatus getStatus() {
+         return status;
+     }
+ 
+-    public void setStatus(String status) {
+-        this.status = status;
+-    }
+-
+     public LocalDateTime getCreatedAt() {
+         return createdAt;
+     }
+ 
+-    public void setCreatedAt(LocalDateTime createdAt) {
+-        this.createdAt = createdAt;
++    private static BigDecimal positiveMoney(BigDecimal value, String name) {
++        BigDecimal normalized = LeasePrecision.money(value);
++        if (normalized.signum() <= 0) {
++            throw new LeaseDomainException(name + " must be positive");
++        }
++        return normalized;
++    }
++
++    private static BigDecimal nonNegativeMoney(BigDecimal value, String name) {
++        BigDecimal normalized = LeasePrecision.money(value);
++        if (normalized.signum() < 0) {
++            throw new LeaseDomainException(name + " must not be negative");
++        }
++        return normalized;
+     }
+ }
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePaymentScheduleStatus.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePaymentScheduleStatus.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b94ec7e73c82a7d7d954394c7777b62a22f1196d
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePaymentScheduleStatus.java
+@@ -0,0 +1,8 @@
++package com.ho.account.asset.domain;
++
++public enum LeasePaymentScheduleStatus {
++    SCHEDULED,
++    ACCOUNTED,
++    PAYMENT_REQUESTED,
++    PAID
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePrecision.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePrecision.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..4db5e0546fff4a873c133ce5b4c11c0c8a930d86
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeasePrecision.java
+@@ -0,0 +1,34 @@
++package com.ho.account.asset.domain;
++
++import java.math.BigDecimal;
++import java.math.RoundingMode;
++
++/**
++ * 리스 회계의 반올림 규칙을 한 곳에 둔다.
++ *
++ * <p>금액은 원장 저장 단위인 소수 둘째 자리에서 HALF_UP으로 확정한다. 현재가치 계산 중에는
++ * 충분한 내부 정밀도를 유지하고, 스케줄의 마지막 회차에서 반올림 잔액을 true-up 한다.</p>
++ */
++public final class LeasePrecision {
++
++    public static final int MONEY_SCALE = 2;
++    public static final int CALCULATION_SCALE = 18;
++    public static final RoundingMode ROUNDING_MODE = RoundingMode.HALF_UP;
++
++    private LeasePrecision() {
++    }
++
++    public static BigDecimal money(BigDecimal value) {
++        if (value == null) {
++            throw new IllegalArgumentException("money value is required");
++        }
++        return value.setScale(MONEY_SCALE, ROUNDING_MODE);
++    }
++
++    public static BigDecimal calculation(BigDecimal value) {
++        if (value == null) {
++            throw new IllegalArgumentException("calculation value is required");
++        }
++        return value.setScale(CALCULATION_SCALE, ROUNDING_MODE);
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseRemeasurement.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseRemeasurement.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..5ceef56673e6de842ea54626b407db9158c016fd
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/LeaseRemeasurement.java
+@@ -0,0 +1,125 @@
++package com.ho.account.asset.domain;
++
++import java.math.BigDecimal;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++
++public final class LeaseRemeasurement {
++
++    private final Long id;
++    private final String requestKey;
++    private final Long contractId;
++    private final LocalDate effectiveDate;
++    private final BigDecimal monthlyPayment;
++    private final LocalDate endDate;
++    private final BigDecimal annualPercentageRate;
++    private final BigDecimal priorLiability;
++    private final BigDecimal remeasuredLiability;
++    private final BigDecimal rightOfUseAssetAdjustment;
++    private final String actor;
++    private final LocalDateTime createdAt;
++
++    private LeaseRemeasurement(
++            Long id,
++            String requestKey,
++            Long contractId,
++            LocalDate effectiveDate,
++            BigDecimal monthlyPayment,
++            LocalDate endDate,
++            BigDecimal annualPercentageRate,
++            BigDecimal priorLiability,
++            BigDecimal remeasuredLiability,
++            BigDecimal rightOfUseAssetAdjustment,
++            String actor,
++            LocalDateTime createdAt) {
++        this.id = id;
++        this.requestKey = requireText(requestKey, "requestKey");
++        if (contractId == null || contractId <= 0) throw new LeaseDomainException("contractId must be positive");
++        this.contractId = contractId;
++        this.effectiveDate = java.util.Objects.requireNonNull(effectiveDate, "effectiveDate is required");
++        this.monthlyPayment = LeasePrecision.money(monthlyPayment);
++        this.endDate = java.util.Objects.requireNonNull(endDate, "endDate is required");
++        this.annualPercentageRate = java.util.Objects.requireNonNull(
++                annualPercentageRate, "annualPercentageRate is required").stripTrailingZeros();
++        this.priorLiability = LeasePrecision.money(priorLiability);
++        this.remeasuredLiability = LeasePrecision.money(remeasuredLiability);
++        this.rightOfUseAssetAdjustment = LeasePrecision.money(rightOfUseAssetAdjustment);
++        this.actor = requireText(actor, "actor");
++        this.createdAt = createdAt;
++    }
++
++    public static LeaseRemeasurement record(
++            String requestKey,
++            Long contractId,
++            LocalDate effectiveDate,
++            BigDecimal monthlyPayment,
++            LocalDate endDate,
++            BigDecimal annualPercentageRate,
++            BigDecimal priorLiability,
++            BigDecimal remeasuredLiability,
++            String actor) {
++        return new LeaseRemeasurement(
++                null,
++                requestKey,
++                contractId,
++                effectiveDate,
++                monthlyPayment,
++                endDate,
++                annualPercentageRate,
++                priorLiability,
++                remeasuredLiability,
++                LeasePrecision.money(remeasuredLiability.subtract(priorLiability)),
++                actor,
++                null);
++    }
++
++    public static LeaseRemeasurement restore(
++            Long id,
++            String requestKey,
++            Long contractId,
++            LocalDate effectiveDate,
++            BigDecimal monthlyPayment,
++            LocalDate endDate,
++            BigDecimal annualPercentageRate,
++            BigDecimal priorLiability,
++            BigDecimal remeasuredLiability,
++            BigDecimal rightOfUseAssetAdjustment,
++            String actor,
++            LocalDateTime createdAt) {
++        return new LeaseRemeasurement(
++                id, requestKey, contractId, effectiveDate, monthlyPayment, endDate,
++                annualPercentageRate, priorLiability, remeasuredLiability,
++                rightOfUseAssetAdjustment, actor, createdAt);
++    }
++
++    public boolean matches(
++            Long contractId,
++            LocalDate effectiveDate,
++            BigDecimal monthlyPayment,
++            LocalDate endDate,
++            BigDecimal annualPercentageRate) {
++        return this.contractId.equals(contractId)
++                && this.effectiveDate.equals(effectiveDate)
++                && this.monthlyPayment.compareTo(LeasePrecision.money(monthlyPayment)) == 0
++                && this.endDate.equals(endDate)
++                && this.annualPercentageRate.compareTo(annualPercentageRate) == 0;
++    }
++
++    public Long getId() { return id; }
++    public String getRequestKey() { return requestKey; }
++    public Long getContractId() { return contractId; }
++    public LocalDate getEffectiveDate() { return effectiveDate; }
++    public BigDecimal getMonthlyPayment() { return monthlyPayment; }
++    public LocalDate getEndDate() { return endDate; }
++    public BigDecimal getAnnualPercentageRate() { return annualPercentageRate; }
++    public BigDecimal getPriorLiability() { return priorLiability; }
++    public BigDecimal getRemeasuredLiability() { return remeasuredLiability; }
++    public BigDecimal getRightOfUseAssetAdjustment() { return rightOfUseAssetAdjustment; }
++    public String getActor() { return actor; }
++    public LocalDateTime getCreatedAt() { return createdAt; }
++
++    private static String requireText(String value, String name) {
++        if (value == null || value.isBlank()) throw new LeaseDomainException(name + " is required");
++        return value.trim();
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/domain/RightOfUseAsset.java b/asset-lease/core/src/main/java/com/ho/account/asset/domain/RightOfUseAsset.java
+index afdcf931b814974740c09d5cb63951f0fa0c1120..d2b627e24f4cadef6ed99991d4bc604624d0a23f 100644
+--- a/asset-lease/core/src/main/java/com/ho/account/asset/domain/RightOfUseAsset.java
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/domain/RightOfUseAsset.java
+@@ -1,135 +1,180 @@
+ package com.ho.account.asset.domain;
+ 
+-import jakarta.persistence.*;
+ import java.math.BigDecimal;
+ import java.time.LocalDate;
+ import java.time.LocalDateTime;
+-
+-/**
+- * IFRS 16 에 따라 인식되는 사용권자산 엔티티.
+- * 리스 계약과 1:1 관계를 가집니다.
+- */
+-@Entity
+-@Table(name = "right_of_use_assets")
+-public class RightOfUseAsset {
+-
+-    @Id
+-    @GeneratedValue(strategy = GenerationType.IDENTITY)
+-    private Long id;
+-
+-    @OneToOne(fetch = FetchType.LAZY)
+-    @JoinColumn(name = "lease_contract_id", nullable = false, unique = true)
+-    private LeaseContract leaseContract; // 관련 리스 계약
+-
+-    @Column(nullable = false, length = 100)
+-    private String assetName; // 사용권자산 명칭
+-
+-    @Column(nullable = false)
+-    private LocalDate recognitionDate; // 사용권자산 인식일
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal initialValue; // 최초 인식 가액
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal currentBookValue; // 현재 장부가액 (상각 후)
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal accumulatedDepreciation; // 누적 상각액
+-
+-    @Column(nullable = false, precision = 19, scale = 2)
+-    private BigDecimal depreciationAmountPerPeriod; // 기간별 상각액
+-
+-    @Column(length = 20)
+-    private String status; // ACTIVE, DISPOSED, TERMINATED
+-
+-    @Column(updatable = false)
+-    private LocalDateTime createdAt;
+-
+-    @PrePersist
+-    protected void onCreate() {
+-        createdAt = LocalDateTime.now();
+-        if (status == null)
+-            status = "ACTIVE";
+-    }
+-
+-    // Getter 및 Setter
+-    public Long getId() {
+-        return id;
+-    }
+-
+-    public void setId(Long id) {
++import java.util.Objects;
++
++public final class RightOfUseAsset {
++
++    private final Long id;
++    private final Long contractId;
++    private final String assetName;
++    private final LocalDate recognitionDate;
++    private final BigDecimal initialValue;
++    private BigDecimal currentBookValue;
++    private BigDecimal accumulatedDepreciation;
++    private BigDecimal cumulativeRemeasurementAdjustment;
++    private BigDecimal depreciationAmountPerPeriod;
++    private LeaseAssetStatus status;
++    private final LocalDateTime createdAt;
++
++    private RightOfUseAsset(
++            Long id,
++            Long contractId,
++            String assetName,
++            LocalDate recognitionDate,
++            BigDecimal initialValue,
++            BigDecimal currentBookValue,
++            BigDecimal accumulatedDepreciation,
++            BigDecimal cumulativeRemeasurementAdjustment,
++            BigDecimal depreciationAmountPerPeriod,
++            LeaseAssetStatus status,
++            LocalDateTime createdAt) {
++        if (contractId == null || contractId <= 0) {
++            throw new LeaseDomainException("contractId must be positive");
++        }
+         this.id = id;
+-    }
+-
+-    public LeaseContract getLeaseContract() {
+-        return leaseContract;
+-    }
+-
+-    public void setLeaseContract(LeaseContract leaseContract) {
+-        this.leaseContract = leaseContract;
+-    }
+-
+-    public String getAssetName() {
+-        return assetName;
+-    }
+-
+-    public void setAssetName(String assetName) {
+-        this.assetName = assetName;
+-    }
+-
+-    public LocalDate getRecognitionDate() {
+-        return recognitionDate;
+-    }
+-
+-    public void setRecognitionDate(LocalDate recognitionDate) {
+-        this.recognitionDate = recognitionDate;
+-    }
+-
+-    public BigDecimal getInitialValue() {
+-        return initialValue;
+-    }
+-
+-    public void setInitialValue(BigDecimal initialValue) {
+-        this.initialValue = initialValue;
+-    }
+-
+-    public BigDecimal getCurrentBookValue() {
+-        return currentBookValue;
+-    }
+-
+-    public void setCurrentBookValue(BigDecimal currentBookValue) {
+-        this.currentBookValue = currentBookValue;
+-    }
+-
+-    public BigDecimal getAccumulatedDepreciation() {
+-        return accumulatedDepreciation;
+-    }
+-
+-    public void setAccumulatedDepreciation(BigDecimal accumulatedDepreciation) {
+-        this.accumulatedDepreciation = accumulatedDepreciation;
+-    }
+-
+-    public BigDecimal getDepreciationAmountPerPeriod() {
+-        return depreciationAmountPerPeriod;
+-    }
+-
+-    public void setDepreciationAmountPerPeriod(BigDecimal depreciationAmountPerPeriod) {
+-        this.depreciationAmountPerPeriod = depreciationAmountPerPeriod;
+-    }
+-
+-    public String getStatus() {
+-        return status;
+-    }
+-
+-    public void setStatus(String status) {
+-        this.status = status;
+-    }
+-
+-    public LocalDateTime getCreatedAt() {
+-        return createdAt;
+-    }
+-
+-    public void setCreatedAt(LocalDateTime createdAt) {
++        this.contractId = contractId;
++        this.assetName = requireText(assetName, "assetName");
++        this.recognitionDate = Objects.requireNonNull(recognitionDate, "recognitionDate is required");
++        this.initialValue = positiveMoney(initialValue, "initialValue");
++        this.currentBookValue = nonNegativeMoney(currentBookValue, "currentBookValue");
++        this.accumulatedDepreciation = nonNegativeMoney(accumulatedDepreciation, "accumulatedDepreciation");
++        this.cumulativeRemeasurementAdjustment = LeasePrecision.money(cumulativeRemeasurementAdjustment);
++        this.depreciationAmountPerPeriod = nonNegativeMoney(depreciationAmountPerPeriod, "depreciationAmountPerPeriod");
++        this.status = Objects.requireNonNull(status, "status is required");
+         this.createdAt = createdAt;
++        assertReconciliation();
++    }
++
++    public static RightOfUseAsset recognize(
++            Long contractId,
++            String assetName,
++            LocalDate recognitionDate,
++            BigDecimal initialValue,
++            int periodCount) {
++        if (periodCount <= 0) {
++            throw new LeaseDomainException("periodCount must be positive");
++        }
++        BigDecimal value = positiveMoney(initialValue, "initialValue");
++        return new RightOfUseAsset(
++                null,
++                contractId,
++                assetName,
++                recognitionDate,
++                value,
++                value,
++                BigDecimal.ZERO,
++                BigDecimal.ZERO,
++                value.divide(BigDecimal.valueOf(periodCount), LeasePrecision.MONEY_SCALE, LeasePrecision.ROUNDING_MODE),
++                LeaseAssetStatus.ACTIVE,
++                null);
++    }
++
++    public static RightOfUseAsset restore(
++            Long id,
++            Long contractId,
++            String assetName,
++            LocalDate recognitionDate,
++            BigDecimal initialValue,
++            BigDecimal currentBookValue,
++            BigDecimal accumulatedDepreciation,
++            BigDecimal cumulativeRemeasurementAdjustment,
++            BigDecimal depreciationAmountPerPeriod,
++            LeaseAssetStatus status,
++            LocalDateTime createdAt) {
++        return new RightOfUseAsset(
++                id,
++                contractId,
++                assetName,
++                recognitionDate,
++                initialValue,
++                currentBookValue,
++                accumulatedDepreciation,
++                cumulativeRemeasurementAdjustment,
++                depreciationAmountPerPeriod,
++                status,
++                createdAt);
++    }
++
++    public BigDecimal depreciateOnePeriod() {
++        if (status == LeaseAssetStatus.FULLY_DEPRECIATED) {
++            return LeasePrecision.money(BigDecimal.ZERO);
++        }
++        if (status != LeaseAssetStatus.ACTIVE) {
++            throw new LeaseDomainException("ROU asset is not active");
++        }
++        // 마지막 기간에는 고정 상각액 대신 남은 장부가를 사용해 음수와 잔액을 방지한다.
++        BigDecimal depreciation = depreciationAmountPerPeriod.min(currentBookValue);
++        accumulatedDepreciation = LeasePrecision.money(accumulatedDepreciation.add(depreciation));
++        currentBookValue = LeasePrecision.money(currentBookValue.subtract(depreciation));
++        if (currentBookValue.signum() == 0) {
++            status = LeaseAssetStatus.FULLY_DEPRECIATED;
++        }
++        assertReconciliation();
++        return depreciation;
++    }
++
++    public void applyRemeasurement(BigDecimal adjustment, int remainingPeriods) {
++        if (status == LeaseAssetStatus.TERMINATED) {
++            throw new LeaseDomainException("Terminated ROU asset cannot be remeasured");
++        }
++        if (remainingPeriods <= 0) {
++            throw new LeaseDomainException("remainingPeriods must be positive");
++        }
++        BigDecimal normalizedAdjustment = LeasePrecision.money(adjustment);
++        BigDecimal adjustedBookValue = LeasePrecision.money(currentBookValue.add(normalizedAdjustment));
++        if (adjustedBookValue.signum() < 0) {
++            throw new LeaseDomainException("Remeasurement cannot make ROU book value negative");
++        }
++        currentBookValue = adjustedBookValue;
++        cumulativeRemeasurementAdjustment =
++                LeasePrecision.money(cumulativeRemeasurementAdjustment.add(normalizedAdjustment));
++        depreciationAmountPerPeriod = currentBookValue.divide(
++                BigDecimal.valueOf(remainingPeriods),
++                LeasePrecision.MONEY_SCALE,
++                LeasePrecision.ROUNDING_MODE);
++        status = currentBookValue.signum() == 0
++                ? LeaseAssetStatus.FULLY_DEPRECIATED
++                : LeaseAssetStatus.ACTIVE;
++        assertReconciliation();
++    }
++
++    private void assertReconciliation() {
++        BigDecimal expected = LeasePrecision.money(
++                initialValue.add(cumulativeRemeasurementAdjustment).subtract(accumulatedDepreciation));
++        if (expected.compareTo(currentBookValue) != 0 || currentBookValue.signum() < 0) {
++            throw new LeaseDomainException("ROU asset balances do not reconcile");
++        }
++    }
++
++    public Long getId() { return id; }
++    public Long getContractId() { return contractId; }
++    public String getAssetName() { return assetName; }
++    public LocalDate getRecognitionDate() { return recognitionDate; }
++    public BigDecimal getInitialValue() { return initialValue; }
++    public BigDecimal getCurrentBookValue() { return currentBookValue; }
++    public BigDecimal getAccumulatedDepreciation() { return accumulatedDepreciation; }
++    public BigDecimal getCumulativeRemeasurementAdjustment() { return cumulativeRemeasurementAdjustment; }
++    public BigDecimal getDepreciationAmountPerPeriod() { return depreciationAmountPerPeriod; }
++    public LeaseAssetStatus getStatus() { return status; }
++    public LocalDateTime getCreatedAt() { return createdAt; }
++
++    private static String requireText(String value, String name) {
++        if (value == null || value.isBlank()) throw new LeaseDomainException(name + " is required");
++        return value.trim();
++    }
++
++    private static BigDecimal positiveMoney(BigDecimal value, String name) {
++        BigDecimal result = LeasePrecision.money(value);
++        if (result.signum() <= 0) throw new LeaseDomainException(name + " must be positive");
++        return result;
++    }
++
++    private static BigDecimal nonNegativeMoney(BigDecimal value, String name) {
++        BigDecimal result = LeasePrecision.money(value);
++        if (result.signum() < 0) throw new LeaseDomainException(name + " must not be negative");
++        return result;
+     }
+ }
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeaseContractJpaEntity.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeaseContractJpaEntity.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2db9393dbf213c8655bb0dcfaeb7b114c3e5a6e6
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeaseContractJpaEntity.java
+@@ -0,0 +1,275 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.Column;
++import jakarta.persistence.Entity;
++import jakarta.persistence.GeneratedValue;
++import jakarta.persistence.GenerationType;
++import jakarta.persistence.Id;
++import jakarta.persistence.Index;
++import jakarta.persistence.PrePersist;
++import jakarta.persistence.PreUpdate;
++import jakarta.persistence.Table;
++import jakarta.persistence.UniqueConstraint;
++import jakarta.persistence.Version;
++import java.math.BigDecimal;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++
++/**
++ * 리스 계약의 물리 저장 모델입니다.
++ *
++ * <p>업무 규칙은 순수 {@code LeaseContract}가 소유하고 이 클래스는 컬럼 정밀도,
++ * optimistic version, 감사 시각처럼 JPA에만 필요한 책임을 소유합니다.</p>
++ */
++@Entity
++@Table(
++        name = "lease_contracts",
++        uniqueConstraints = @UniqueConstraint(
++                name = "uq_lease_contracts_contract_no",
++                columnNames = "contract_no"),
++        indexes = {
++            @Index(
++                    name = "idx_lease_contracts_accounting_candidates",
++                    columnList = "ifrs16_applicable,status,start_date,end_date,id"),
++            @Index(
++                    name = "idx_lease_contracts_payment_candidates",
++                    columnList = "status,payment_day,id")
++        })
++public class LeaseContractJpaEntity {
++
++    @Id
++    @GeneratedValue(strategy = GenerationType.IDENTITY)
++    private Long id;
++
++    @Version
++    @Column(nullable = false)
++    private Long version;
++
++    @Column(name = "contract_no", nullable = false, length = 50)
++    private String contractNo;
++
++    @Column(name = "contract_name", nullable = false, length = 100)
++    private String contractName;
++
++    @Column(name = "lessor_code", nullable = false, length = 20)
++    private String lessorCode;
++
++    @Column(name = "start_date", nullable = false)
++    private LocalDate startDate;
++
++    @Column(name = "end_date", nullable = false)
++    private LocalDate endDate;
++
++    @Column(name = "monthly_payment", nullable = false, precision = 19, scale = 2)
++    private BigDecimal monthlyPayment;
++
++    @Column(name = "payment_day", nullable = false)
++    private Integer paymentDay;
++
++    /**
++     * 연 할인율(퍼센트)을 최대 3자리 정수부와 소수 8자리로 제한합니다.
++     * 계산 중간 정밀도는 도메인이 더 크게 유지하고 저장 snapshot만 이 범위로 확정합니다.
++     */
++    @Column(name = "discount_rate", nullable = false, precision = 11, scale = 8)
++    private BigDecimal discountRate;
++
++    @Column(name = "initial_rou_value", nullable = false, precision = 19, scale = 2)
++    private BigDecimal initialRightOfUseAssetValue;
++
++    @Column(name = "initial_lease_liability_value", nullable = false, precision = 19, scale = 2)
++    private BigDecimal initialLeaseLiabilityValue;
++
++    @Column(nullable = false, length = 20)
++    private String status;
++
++    @Column(name = "dept_code", nullable = false, length = 20)
++    private String departmentCode;
++
++    @Column(name = "expense_account_code", nullable = false, length = 20)
++    private String expenseAccountCode;
++
++    @Column(name = "ifrs16_applicable", nullable = false)
++    private boolean ifrs16Applicable;
++
++    @Column(name = "short_term_lease", nullable = false)
++    private boolean shortTermLease;
++
++    @Column(name = "low_value_lease", nullable = false)
++    private boolean lowValueLease;
++
++    @Column(name = "created_by", nullable = false, updatable = false, length = 80)
++    private String createdBy;
++
++    @Column(name = "created_at", nullable = false, updatable = false)
++    private LocalDateTime createdAt;
++
++    @Column(name = "updated_at", nullable = false)
++    private LocalDateTime updatedAt;
++
++    protected LeaseContractJpaEntity() {
++    }
++
++    @PrePersist
++    void onCreate() {
++        LocalDateTime now = LocalDateTime.now();
++        createdAt = createdAt == null ? now : createdAt;
++        updatedAt = updatedAt == null ? createdAt : updatedAt;
++    }
++
++    @PreUpdate
++    void onUpdate() {
++        updatedAt = LocalDateTime.now();
++    }
++
++    Long getId() {
++        return id;
++    }
++
++    Long getVersion() {
++        return version;
++    }
++
++    String getContractNo() {
++        return contractNo;
++    }
++
++    void setContractNo(String contractNo) {
++        this.contractNo = contractNo;
++    }
++
++    String getContractName() {
++        return contractName;
++    }
++
++    void setContractName(String contractName) {
++        this.contractName = contractName;
++    }
++
++    String getLessorCode() {
++        return lessorCode;
++    }
++
++    void setLessorCode(String lessorCode) {
++        this.lessorCode = lessorCode;
++    }
++
++    LocalDate getStartDate() {
++        return startDate;
++    }
++
++    void setStartDate(LocalDate startDate) {
++        this.startDate = startDate;
++    }
++
++    LocalDate getEndDate() {
++        return endDate;
++    }
++
++    void setEndDate(LocalDate endDate) {
++        this.endDate = endDate;
++    }
++
++    BigDecimal getMonthlyPayment() {
++        return monthlyPayment;
++    }
++
++    void setMonthlyPayment(BigDecimal monthlyPayment) {
++        this.monthlyPayment = monthlyPayment;
++    }
++
++    Integer getPaymentDay() {
++        return paymentDay;
++    }
++
++    void setPaymentDay(Integer paymentDay) {
++        this.paymentDay = paymentDay;
++    }
++
++    BigDecimal getDiscountRate() {
++        return discountRate;
++    }
++
++    void setDiscountRate(BigDecimal discountRate) {
++        this.discountRate = discountRate;
++    }
++
++    BigDecimal getInitialRightOfUseAssetValue() {
++        return initialRightOfUseAssetValue;
++    }
++
++    void setInitialRightOfUseAssetValue(BigDecimal value) {
++        this.initialRightOfUseAssetValue = value;
++    }
++
++    BigDecimal getInitialLeaseLiabilityValue() {
++        return initialLeaseLiabilityValue;
++    }
++
++    void setInitialLeaseLiabilityValue(BigDecimal value) {
++        this.initialLeaseLiabilityValue = value;
++    }
++
++    String getStatus() {
++        return status;
++    }
++
++    void setStatus(String status) {
++        this.status = status;
++    }
++
++    String getDepartmentCode() {
++        return departmentCode;
++    }
++
++    void setDepartmentCode(String departmentCode) {
++        this.departmentCode = departmentCode;
++    }
++
++    String getExpenseAccountCode() {
++        return expenseAccountCode;
++    }
++
++    void setExpenseAccountCode(String expenseAccountCode) {
++        this.expenseAccountCode = expenseAccountCode;
++    }
++
++    boolean isIfrs16Applicable() {
++        return ifrs16Applicable;
++    }
++
++    void setIfrs16Applicable(boolean ifrs16Applicable) {
++        this.ifrs16Applicable = ifrs16Applicable;
++    }
++
++    boolean isShortTermLease() {
++        return shortTermLease;
++    }
++
++    void setShortTermLease(boolean shortTermLease) {
++        this.shortTermLease = shortTermLease;
++    }
++
++    boolean isLowValueLease() {
++        return lowValueLease;
++    }
++
++    void setLowValueLease(boolean lowValueLease) {
++        this.lowValueLease = lowValueLease;
++    }
++
++    String getCreatedBy() {
++        return createdBy;
++    }
++
++    void setCreatedBy(String createdBy) {
++        this.createdBy = createdBy;
++    }
++
++    LocalDateTime getCreatedAt() {
++        return createdAt;
++    }
++
++    LocalDateTime getUpdatedAt() {
++        return updatedAt;
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeaseLiabilityJpaEntity.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeaseLiabilityJpaEntity.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..60457acfb01f440bbb3cfd5ba1015f7b560be614
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeaseLiabilityJpaEntity.java
+@@ -0,0 +1,120 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.Column;
++import jakarta.persistence.Entity;
++import jakarta.persistence.GeneratedValue;
++import jakarta.persistence.GenerationType;
++import jakarta.persistence.Id;
++import jakarta.persistence.PrePersist;
++import jakarta.persistence.Table;
++import jakarta.persistence.UniqueConstraint;
++import jakarta.persistence.Version;
++import java.math.BigDecimal;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++
++@Entity
++@Table(
++        name = "lease_liabilities",
++        uniqueConstraints = @UniqueConstraint(
++                name = "uq_lease_liabilities_contract",
++                columnNames = "lease_contract_id"))
++public class LeaseLiabilityJpaEntity {
++
++    @Id
++    @GeneratedValue(strategy = GenerationType.IDENTITY)
++    private Long id;
++
++    @Version
++    @Column(nullable = false)
++    private Long version;
++
++    @Column(name = "lease_contract_id", nullable = false)
++    private Long contractId;
++
++    @Column(name = "recognition_date", nullable = false)
++    private LocalDate recognitionDate;
++
++    @Column(name = "initial_value", nullable = false, precision = 19, scale = 2)
++    private BigDecimal initialValue;
++
++    @Column(name = "current_value", nullable = false, precision = 19, scale = 2)
++    private BigDecimal currentValue;
++
++    @Column(name = "accumulated_interest_expense", nullable = false, precision = 19, scale = 2)
++    private BigDecimal accumulatedInterestExpense;
++
++    @Column(nullable = false, length = 20)
++    private String status;
++
++    @Column(name = "created_at", nullable = false, updatable = false)
++    private LocalDateTime createdAt;
++
++    protected LeaseLiabilityJpaEntity() {
++    }
++
++    @PrePersist
++    void onCreate() {
++        createdAt = createdAt == null ? LocalDateTime.now() : createdAt;
++    }
++
++    Long getId() {
++        return id;
++    }
++
++    Long getVersion() {
++        return version;
++    }
++
++    Long getContractId() {
++        return contractId;
++    }
++
++    void setContractId(Long contractId) {
++        this.contractId = contractId;
++    }
++
++    LocalDate getRecognitionDate() {
++        return recognitionDate;
++    }
++
++    void setRecognitionDate(LocalDate recognitionDate) {
++        this.recognitionDate = recognitionDate;
++    }
++
++    BigDecimal getInitialValue() {
++        return initialValue;
++    }
++
++    void setInitialValue(BigDecimal initialValue) {
++        this.initialValue = initialValue;
++    }
++
++    BigDecimal getCurrentValue() {
++        return currentValue;
++    }
++
++    void setCurrentValue(BigDecimal currentValue) {
++        this.currentValue = currentValue;
++    }
++
++    BigDecimal getAccumulatedInterestExpense() {
++        return accumulatedInterestExpense;
++    }
++
++    void setAccumulatedInterestExpense(BigDecimal accumulatedInterestExpense) {
++        this.accumulatedInterestExpense = accumulatedInterestExpense;
++    }
++
++    String getStatus() {
++        return status;
++    }
++
++    void setStatus(String status) {
++        this.status = status;
++    }
++
++    LocalDateTime getCreatedAt() {
++        return createdAt;
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeasePaymentScheduleJpaEntity.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeasePaymentScheduleJpaEntity.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..fdf6c15c9676aae1338b19864a2e3f326652716a
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/LeasePaymentScheduleJpaEntity.java
+@@ -0,0 +1,162 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.Column;
++import jakarta.persistence.Entity;
++import jakarta.persistence.GeneratedValue;
++import jakarta.persistence.GenerationType;
++import jakarta.persistence.Id;
++import jakarta.persistence.Index;
++import jakarta.persistence.PrePersist;
++import jakarta.persistence.Table;
++import jakarta.persistence.UniqueConstraint;
++import jakarta.persistence.Version;
++import java.math.BigDecimal;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++
++@Entity
++@Table(
++        name = "lease_payment_schedules",
++        uniqueConstraints = {
++            @UniqueConstraint(
++                    name = "uq_lease_payment_schedules_contract_date",
++                    columnNames = {"lease_contract_id", "payment_date"}),
++            @UniqueConstraint(
++                    name = "uq_lease_payment_schedules_contract_sequence",
++                    columnNames = {"lease_contract_id", "sequence_no"})
++        },
++        indexes = @Index(
++                name = "idx_lease_schedules_contract_status_date",
++                columnList = "lease_contract_id,status,payment_date,id"))
++public class LeasePaymentScheduleJpaEntity {
++
++    @Id
++    @GeneratedValue(strategy = GenerationType.IDENTITY)
++    private Long id;
++
++    @Version
++    @Column(nullable = false)
++    private Long version;
++
++    @Column(name = "lease_contract_id", nullable = false)
++    private Long contractId;
++
++    @Column(name = "sequence_no", nullable = false)
++    private Integer sequence;
++
++    @Column(name = "payment_date", nullable = false)
++    private LocalDate paymentDate;
++
++    @Column(name = "scheduled_payment_amount", nullable = false, precision = 19, scale = 2)
++    private BigDecimal scheduledPaymentAmount;
++
++    @Column(name = "actual_payment_amount", precision = 19, scale = 2)
++    private BigDecimal actualPaymentAmount;
++
++    @Column(name = "interest_portion", nullable = false, precision = 19, scale = 2)
++    private BigDecimal interestPortion;
++
++    @Column(name = "principal_portion", nullable = false, precision = 19, scale = 2)
++    private BigDecimal principalPortion;
++
++    @Column(name = "remaining_lease_liability", nullable = false, precision = 19, scale = 2)
++    private BigDecimal remainingLeaseLiability;
++
++    @Column(nullable = false, length = 30)
++    private String status;
++
++    @Column(name = "created_at", nullable = false, updatable = false)
++    private LocalDateTime createdAt;
++
++    protected LeasePaymentScheduleJpaEntity() {
++    }
++
++    @PrePersist
++    void onCreate() {
++        createdAt = createdAt == null ? LocalDateTime.now() : createdAt;
++    }
++
++    Long getId() {
++        return id;
++    }
++
++    Long getVersion() {
++        return version;
++    }
++
++    Long getContractId() {
++        return contractId;
++    }
++
++    void setContractId(Long contractId) {
++        this.contractId = contractId;
++    }
++
++    Integer getSequence() {
++        return sequence;
++    }
++
++    void setSequence(Integer sequence) {
++        this.sequence = sequence;
++    }
++
++    LocalDate getPaymentDate() {
++        return paymentDate;
++    }
++
++    void setPaymentDate(LocalDate paymentDate) {
++        this.paymentDate = paymentDate;
++    }
++
++    BigDecimal getScheduledPaymentAmount() {
++        return scheduledPaymentAmount;
++    }
++
++    void setScheduledPaymentAmount(BigDecimal scheduledPaymentAmount) {
++        this.scheduledPaymentAmount = scheduledPaymentAmount;
++    }
++
++    BigDecimal getActualPaymentAmount() {
++        return actualPaymentAmount;
++    }
++
++    void setActualPaymentAmount(BigDecimal actualPaymentAmount) {
++        this.actualPaymentAmount = actualPaymentAmount;
++    }
++
++    BigDecimal getInterestPortion() {
++        return interestPortion;
++    }
++
++    void setInterestPortion(BigDecimal interestPortion) {
++        this.interestPortion = interestPortion;
++    }
++
++    BigDecimal getPrincipalPortion() {
++        return principalPortion;
++    }
++
++    void setPrincipalPortion(BigDecimal principalPortion) {
++        this.principalPortion = principalPortion;
++    }
++
++    BigDecimal getRemainingLeaseLiability() {
++        return remainingLeaseLiability;
++    }
++
++    void setRemainingLeaseLiability(BigDecimal remainingLeaseLiability) {
++        this.remainingLeaseLiability = remainingLeaseLiability;
++    }
++
++    String getStatus() {
++        return status;
++    }
++
++    void setStatus(String status) {
++        this.status = status;
++    }
++
++    LocalDateTime getCreatedAt() {
++        return createdAt;
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/RightOfUseAssetJpaEntity.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/RightOfUseAssetJpaEntity.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e2bb434caae41911026f161f3f713abdf25674eb
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/RightOfUseAssetJpaEntity.java
+@@ -0,0 +1,142 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.Column;
++import jakarta.persistence.Entity;
++import jakarta.persistence.GeneratedValue;
++import jakarta.persistence.GenerationType;
++import jakarta.persistence.Id;
++import jakarta.persistence.PrePersist;
++import jakarta.persistence.Table;
++import jakarta.persistence.UniqueConstraint;
++import jakarta.persistence.Version;
++import java.math.BigDecimal;
++import java.time.LocalDate;
++import java.time.LocalDateTime;
++
++@Entity
++@Table(
++        name = "right_of_use_assets",
++        uniqueConstraints = @UniqueConstraint(
++                name = "uq_right_of_use_assets_contract",
++                columnNames = "lease_contract_id"))
++public class RightOfUseAssetJpaEntity {
++
++    @Id
++    @GeneratedValue(strategy = GenerationType.IDENTITY)
++    private Long id;
++
++    @Version
++    @Column(nullable = false)
++    private Long version;
++
++    @Column(name = "lease_contract_id", nullable = false)
++    private Long contractId;
++
++    @Column(name = "asset_name", nullable = false, length = 100)
++    private String assetName;
++
++    @Column(name = "recognition_date", nullable = false)
++    private LocalDate recognitionDate;
++
++    @Column(name = "initial_value", nullable = false, precision = 19, scale = 2)
++    private BigDecimal initialValue;
++
++    @Column(name = "current_book_value", nullable = false, precision = 19, scale = 2)
++    private BigDecimal currentBookValue;
++
++    @Column(name = "accumulated_depreciation", nullable = false, precision = 19, scale = 2)
++    private BigDecimal accumulatedDepreciation;
++
++    @Column(name = "depreciation_amount_per_period", nullable = false, precision = 19, scale = 2)
++    private BigDecimal depreciationAmountPerPeriod;
++
++    @Column(nullable = false, length = 20)
++    private String status;
++
++    @Column(name = "created_at", nullable = false, updatable = false)
++    private LocalDateTime createdAt;
++
++    protected RightOfUseAssetJpaEntity() {
++    }
++
++    @PrePersist
++    void onCreate() {
++        createdAt = createdAt == null ? LocalDateTime.now() : createdAt;
++    }
++
++    Long getId() {
++        return id;
++    }
++
++    Long getVersion() {
++        return version;
++    }
++
++    Long getContractId() {
++        return contractId;
++    }
++
++    void setContractId(Long contractId) {
++        this.contractId = contractId;
++    }
++
++    String getAssetName() {
++        return assetName;
++    }
++
++    void setAssetName(String assetName) {
++        this.assetName = assetName;
++    }
++
++    LocalDate getRecognitionDate() {
++        return recognitionDate;
++    }
++
++    void setRecognitionDate(LocalDate recognitionDate) {
++        this.recognitionDate = recognitionDate;
++    }
++
++    BigDecimal getInitialValue() {
++        return initialValue;
++    }
++
++    void setInitialValue(BigDecimal initialValue) {
++        this.initialValue = initialValue;
++    }
++
++    BigDecimal getCurrentBookValue() {
++        return currentBookValue;
++    }
++
++    void setCurrentBookValue(BigDecimal currentBookValue) {
++        this.currentBookValue = currentBookValue;
++    }
++
++    BigDecimal getAccumulatedDepreciation() {
++        return accumulatedDepreciation;
++    }
++
++    void setAccumulatedDepreciation(BigDecimal accumulatedDepreciation) {
++        this.accumulatedDepreciation = accumulatedDepreciation;
++    }
++
++    BigDecimal getDepreciationAmountPerPeriod() {
++        return depreciationAmountPerPeriod;
++    }
++
++    void setDepreciationAmountPerPeriod(BigDecimal depreciationAmountPerPeriod) {
++        this.depreciationAmountPerPeriod = depreciationAmountPerPeriod;
++    }
++
++    String getStatus() {
++        return status;
++    }
++
++    void setStatus(String status) {
++        this.status = status;
++    }
++
++    LocalDateTime getCreatedAt() {
++        return createdAt;
++    }
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeaseContractJpaRepository.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeaseContractJpaRepository.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ef5d04532bc6e2bc7c644e4c3bffe5535f0f7183
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeaseContractJpaRepository.java
+@@ -0,0 +1,37 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.LockModeType;
++import java.time.LocalDate;
++import java.util.List;
++import java.util.Optional;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.data.jpa.repository.Lock;
++import org.springframework.data.jpa.repository.Query;
++import org.springframework.data.repository.query.Param;
++
++interface SpringDataLeaseContractJpaRepository
++        extends JpaRepository<LeaseContractJpaEntity, Long> {
++
++    Optional<LeaseContractJpaEntity> findByContractNo(String contractNo);
++
++    List<LeaseContractJpaEntity> findByStatusOrderById(String status);
++
++    @Query("""
++            select contract.id
++            from LeaseContractJpaEntity contract
++            where contract.ifrs16Applicable = true
++              and contract.shortTermLease = false
++              and contract.lowValueLease = false
++              and contract.status in ('ACTIVE', 'MODIFIED')
++              and contract.startDate <= :periodEnd
++              and contract.endDate >= :periodStart
++            order by contract.id
++            """)
++    List<Long> findAccountingCandidateIds(
++            @Param("periodStart") LocalDate periodStart,
++            @Param("periodEnd") LocalDate periodEnd);
++
++    @Lock(LockModeType.PESSIMISTIC_WRITE)
++    @Query("select contract from LeaseContractJpaEntity contract where contract.id = :id")
++    Optional<LeaseContractJpaEntity> findByIdForUpdate(@Param("id") Long id);
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeaseLiabilityJpaRepository.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeaseLiabilityJpaRepository.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..701cb6e7011829a318132809fcf0a44747952ea1
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeaseLiabilityJpaRepository.java
+@@ -0,0 +1,23 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.LockModeType;
++import java.util.Optional;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.data.jpa.repository.Lock;
++import org.springframework.data.jpa.repository.Query;
++import org.springframework.data.repository.query.Param;
++
++interface SpringDataLeaseLiabilityJpaRepository
++        extends JpaRepository<LeaseLiabilityJpaEntity, Long> {
++
++    Optional<LeaseLiabilityJpaEntity> findByContractId(Long contractId);
++
++    @Lock(LockModeType.PESSIMISTIC_WRITE)
++    @Query("""
++            select liability
++            from LeaseLiabilityJpaEntity liability
++            where liability.contractId = :contractId
++            """)
++    Optional<LeaseLiabilityJpaEntity> findByContractIdForUpdate(
++            @Param("contractId") Long contractId);
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeasePaymentScheduleJpaRepository.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeasePaymentScheduleJpaRepository.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9032bceb06b04437218ab89b7f07174439787d7e
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataLeasePaymentScheduleJpaRepository.java
+@@ -0,0 +1,32 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.LockModeType;
++import java.time.LocalDate;
++import java.util.List;
++import java.util.Optional;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.data.jpa.repository.Lock;
++import org.springframework.data.jpa.repository.Query;
++import org.springframework.data.repository.query.Param;
++
++interface SpringDataLeasePaymentScheduleJpaRepository
++        extends JpaRepository<LeasePaymentScheduleJpaEntity, Long> {
++
++    List<LeasePaymentScheduleJpaEntity> findByContractIdOrderByPaymentDateAsc(Long contractId);
++
++    @Lock(LockModeType.PESSIMISTIC_WRITE)
++    @Query("""
++            select schedule
++            from LeasePaymentScheduleJpaEntity schedule
++            where schedule.contractId = :contractId
++              and schedule.paymentDate between :periodStart and :periodEnd
++            order by schedule.paymentDate, schedule.id
++            """)
++    Optional<LeasePaymentScheduleJpaEntity> findAccountingScheduleForUpdate(
++            @Param("contractId") Long contractId,
++            @Param("periodStart") LocalDate periodStart,
++            @Param("periodEnd") LocalDate periodEnd);
++
++    void deleteByContractIdAndPaymentDateGreaterThanEqual(
++            Long contractId, LocalDate effectiveDate);
++}
+diff --git a/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataRightOfUseAssetJpaRepository.java b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataRightOfUseAssetJpaRepository.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf994c75794e737af5aad28940212c37020a2f43
+--- /dev/null
++++ b/asset-lease/core/src/main/java/com/ho/account/asset/infrastructure/persistence/SpringDataRightOfUseAssetJpaRepository.java
+@@ -0,0 +1,23 @@
++package com.ho.account.asset.infrastructure.persistence;
++
++import jakarta.persistence.LockModeType;
++import java.util.Optional;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.data.jpa.repository.Lock;
++import org.springframework.data.jpa.repository.Query;
++import org.springframework.data.repository.query.Param;
++
++interface SpringDataRightOfUseAssetJpaRepository
++        extends JpaRepository<RightOfUseAssetJpaEntity, Long> {
++
++    Optional<RightOfUseAssetJpaEntity> findByContractId(Long contractId);
++
++    @Lock(LockModeType.PESSIMISTIC_WRITE)
++    @Query("""
++            select asset
++            from RightOfUseAssetJpaEntity asset
++            where asset.contractId = :contractId
++            """)
++    Optional<RightOfUseAssetJpaEntity> findByContractIdForUpdate(
++            @Param("contractId") Long contractId);
++}
+diff --git a/gateway/src/main/java/com/ho/account/gateway/web/FallbackController.java b/gateway/src/main/java/com/ho/account/gateway/web/FallbackController.java
+index 149c6977eed909c70b1921f3a5a1ed6ac91cd4d8..7db7f4b4705aff182f00f510c205454d40225d28 100644
+--- a/gateway/src/main/java/com/ho/account/gateway/web/FallbackController.java
++++ b/gateway/src/main/java/com/ho/account/gateway/web/FallbackController.java
+@@ -62,4 +62,13 @@ public Mono<ResponseEntity<Map<String, Object>>> budgetFallback() {
+         response.put("message", "현재 예산(Budget) 시스템 점검 중이거나 장애가 발생했습니다. 잠시 후 다시 시도해 주세요.");
+         return Mono.just(ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(response));
+     }
++
++    @RequestMapping("/asset-lease")
++    public Mono<ResponseEntity<Map<String, Object>>> assetLeaseFallback() {
++        log.error("[서킷 브레이커 발생] Asset Lease 서비스에 연결할 수 없습니다.");
++        Map<String, Object> response = new HashMap<>();
++        response.put("status", HttpStatus.SERVICE_UNAVAILABLE.value());
++        response.put("message", "현재 자산/리스회계(Asset Lease) 시스템에 연결할 수 없습니다. 잠시 후 다시 시도해 주세요.");
++        return Mono.just(ResponseEntity.status(HttpStatus.SERVICE_UNAVAILABLE).body(response));
++    }
+ }
+diff --git a/gateway/src/test/java/com/ho/account/gateway/GatewayRouteSecurityPolicyTest.java b/gateway/src/test/java/com/ho/account/gateway/GatewayRouteSecurityPolicyTest.java
+index 7563f6cfc9a1a05d3e59ac48034cd816e60804a1..a0d515f2d1b1298c626db804e396d55aa0f73d75 100644
+--- a/gateway/src/test/java/com/ho/account/gateway/GatewayRouteSecurityPolicyTest.java
++++ b/gateway/src/test/java/com/ho/account/gateway/GatewayRouteSecurityPolicyTest.java
+@@ -114,6 +114,42 @@ void budgetFallbackReturnsServiceUnavailableWithoutPretendingToProcessBudgetWork
+                 .containsKey("message");
+     }
+ 
++    @Test
++    void assetLeasePathsUseDedicatedCircuitBreakerRouteBeforeLegacyCatchAll() {
++        Properties properties = loadGatewayProperties();
++        int assetLeaseRouteIndex = routeIndex(properties, "asset-lease-api");
++        int legacyCatchAllRouteIndex = routeIndex(properties, "account-api");
++
++        assertThat(assetLeaseRouteIndex).isGreaterThanOrEqualTo(0);
++        assertThat(legacyCatchAllRouteIndex).isGreaterThan(assetLeaseRouteIndex);
++        assertThat(properties.getProperty(
++                        "spring.cloud.gateway.routes[" + assetLeaseRouteIndex + "].uri"))
++                .isEqualTo("lb://asset-lease-service");
++        assertThat(properties.getProperty(
++                        "spring.cloud.gateway.routes[" + assetLeaseRouteIndex + "].predicates[0]"))
++                .isEqualTo("Path=/api/fixed-assets/**,/api/ifrs16/**");
++        assertThat(properties.getProperty(
++                        "spring.cloud.gateway.routes[" + assetLeaseRouteIndex + "].filters[0].name"))
++                .isEqualTo("CircuitBreaker");
++        assertThat(properties.getProperty(
++                        "spring.cloud.gateway.routes[" + assetLeaseRouteIndex + "].filters[0].args.name"))
++                .isEqualTo("assetLeaseCircuitBreaker");
++        assertThat(properties.getProperty(
++                        "spring.cloud.gateway.routes[" + assetLeaseRouteIndex + "].filters[0].args.fallbackUri"))
++                .isEqualTo("forward:/fallback/asset-lease");
++    }
++
++    @Test
++    void assetLeaseFallbackReturnsServiceUnavailableWithoutPretendingToProcessWork() {
++        ResponseEntity<Map<String, Object>> response = Objects.requireNonNull(
++                new FallbackController().assetLeaseFallback().block());
++
++        assertThat(response.getStatusCode().value()).isEqualTo(503);
++        assertThat(response.getBody())
++                .containsEntry("status", 503)
++                .containsKey("message");
++    }
++
+     private int routeIndex(Properties properties, String routeId) {
+         for (int index = 0; index < properties.size(); index++) {
+             if (routeId.equals(properties.getProperty(

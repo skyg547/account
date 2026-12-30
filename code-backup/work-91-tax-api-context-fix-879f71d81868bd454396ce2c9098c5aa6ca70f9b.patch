@@ -1,0 +1,166 @@
+diff --git a/tax/api/src/test/java/com/ho/account/tax/api/TaxApiApplicationTests.java b/tax/api/src/test/java/com/ho/account/tax/api/TaxApiApplicationTests.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3db90e4879e12e9ba3a46aa8b8fa2ccbb67f7940
+--- /dev/null
++++ b/tax/api/src/test/java/com/ho/account/tax/api/TaxApiApplicationTests.java
+@@ -0,0 +1,80 @@
++package com.ho.account.tax.api;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.ho.account.tax.api.adapter.in.web.APInvoiceController;
++import com.ho.account.tax.application.port.in.TaxInvoiceUseCase;
++import com.ho.account.tax.repository.TaxInvoiceRepository;
++import org.junit.jupiter.api.DisplayName;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.context.ConfigurableApplicationContext;
++import org.springframework.core.env.Environment;
++import org.springframework.core.env.Profiles;
++import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.test.context.ActiveProfiles;
++
++/**
++ * 🧪 [Tax API ApplicationContext 로드 및 의존성 주입 검증 테스트]
++ *
++ * <p><strong>Pedagogical Explanation & Design Intent (설계 의도 및 교육적 설명):</strong></p>
++ * <ul>
++ *   <li><strong>1. Context Loading Verification (애플리케이션 컨텍스트 구동 검증):</strong>
++ *       Spring Boot 기반의 Tax API 서비스가 구동에 필요한 모든 Bean 및 구성 정보(Configuration)를
++ *       오류 없이 정상 로드하고 컨텍스트를 성공적으로 생성하는지 검증합니다.</li>
++ *   <li><strong>2. Profile Isolation (local 프로파일 격리 테스트):</strong>
++ *       {@code @ActiveProfiles("local")} 어노테이션을 지정하여 외부 PostgreSQL 데이터베이스 및
++ *       Spring Cloud 제어 플레인(Discovery, Vault, Config) 의존성을 완전 비활성화하고,
++ *       H2 인메모리 데이터베이스 기반의 격리된 테스트 환경을 구축합니다.</li>
++ *   <li><strong>3. Architectural Bean Dependency Injection (계층별 주요 빈 주입 검증):</strong>
++ *       헥사고날 아키텍처 원칙에 따라 REST 컨트롤러 어댑터({@link APInvoiceController}),
++ *       인바운드 유스케이스 포트({@link TaxInvoiceUseCase}), 영속성 레포지토리({@link TaxInvoiceRepository})가
++ *       정상적으로 스프링 컨테이너에 주입되었는지 검증합니다.</li>
++ * </ul>
++ */
++@SpringBootTest(classes = TaxApiApplication.class, webEnvironment = SpringBootTest.WebEnvironment.NONE)
++@ActiveProfiles("local")
++class TaxApiApplicationTests {
++
++    @Autowired
++    private ConfigurableApplicationContext context;
++
++    @Autowired
++    private Environment environment;
++
++    @Autowired
++    private APInvoiceController apInvoiceController;
++
++    @Autowired
++    private TaxInvoiceUseCase taxInvoiceUseCase;
++
++    @Autowired
++    private TaxInvoiceRepository taxInvoiceRepository;
++
++    @Autowired
++    private JdbcTemplate jdbcTemplate;
++
++    @Test
++    @DisplayName("local 프로파일 환경에서 Tax API 애플리케이션의 ApplicationContext가 성공적으로 로드되고 주요 Bean이 주입된다")
++    void contextLoads() {
++        // 1. Context Activation & Active Profile Verification (컨텍스트 활성화 및 활성 프로파일 검증)
++        assertThat(context.isActive()).isTrue();
++        assertThat(environment.acceptsProfiles(Profiles.of("local"))).isTrue();
++
++        // 2. Web Adapter & UseCase Bean Injection Verification (웹 어댑터 및 유스케이스 빈 주입 검증)
++        assertThat(apInvoiceController).isNotNull();
++        assertThat(taxInvoiceUseCase).isNotNull();
++
++        // 3. Persistence Layer Bean Verification (영속성 계층 레포지토리 및 JdbcTemplate 빈 검증)
++        assertThat(taxInvoiceRepository).isNotNull();
++        assertThat(jdbcTemplate).isNotNull();
++
++        // 4. In-Memory H2 Datasource Configuration Verification (H2 인메모리 데이터소스 URL 설정 검증)
++        assertThat(environment.getProperty("spring.datasource.url"))
++                .contains("jdbc:h2:mem:")
++                .contains("MODE=PostgreSQL");
++        assertThat(environment.getProperty("spring.datasource.driver-class-name"))
++                .isEqualTo("org.h2.Driver");
++    }
++}
+diff --git a/tax/api/src/test/java/com/ho/account/tax/api/TaxPostgresqlSchemaContextTest.java b/tax/api/src/test/java/com/ho/account/tax/api/TaxPostgresqlSchemaContextTest.java
+index c82830731e6df04aa1dece77ec712769b65af653..4dc83da9d0833fea05034b8eaee80c2d841ffafd 100644
+--- a/tax/api/src/test/java/com/ho/account/tax/api/TaxPostgresqlSchemaContextTest.java
++++ b/tax/api/src/test/java/com/ho/account/tax/api/TaxPostgresqlSchemaContextTest.java
+@@ -3,32 +3,32 @@
+ import static org.assertj.core.api.Assertions.assertThat;
+ 
+ import com.ho.account.tax.repository.TaxInvoiceRepository;
++import org.junit.jupiter.api.DisplayName;
+ import org.junit.jupiter.api.Test;
+ import org.springframework.beans.factory.annotation.Autowired;
+ import org.springframework.boot.test.context.SpringBootTest;
+ import org.springframework.jdbc.core.JdbcTemplate;
++import org.springframework.test.context.ActiveProfiles;
+ 
++/**
++ * 🧪 [Tax API PostgreSQL 스키마 정합성 검증 테스트]
++ *
++ * <p><strong>Pedagogical Explanation & Design Intent (설계 의도 및 교육적 설명):</strong></p>
++ * <ul>
++ *   <li><strong>Flyway Schema Migration Verification (Flyway 마이그레이션 이력 검증):</strong>
++ *       Flyway 스크립트({@code db/tax-migration})가 H2 인메모리(PostgreSQL 모드) DB에 정상 적용되어
++ *       마이그레이션 버전 이력({@code flyway_schema_history})이 남는지 검증합니다.</li>
++ *   <li><strong>Table Schema Creation Verification (테이블 스키마 생성 검증):</strong>
++ *       세금계산서 도메인 관련 테이블({@code tax_invoices})이 PostgreSQL 스키마에 정의된 구조대로
++ *       정상 생성되었는지 {@code information_schema.tables} 조회를 통해 확인합니다.</li>
++ *   <li><strong>JPA Repository Integration (JPA 레포지토리 연동 검증):</strong>
++ *       {@link TaxInvoiceRepository}를 통해 데이터베이스 쿼리가 에러 없이 정상 실행되는지 검증합니다.</li>
++ * </ul>
++ */
+ @SpringBootTest(
+         classes = TaxApiApplication.class,
+-        webEnvironment = SpringBootTest.WebEnvironment.NONE,
+-        properties = {
+-                "spring.profiles.active=local",
+-                "spring.datasource.url=jdbc:h2:mem:tax-api-pg-schema;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DB_CLOSE_DELAY=-1",
+-                "spring.datasource.driver-class-name=org.h2.Driver",
+-                "spring.datasource.username=sa",
+-                "spring.datasource.password=",
+-                "spring.flyway.enabled=true",
+-                "spring.flyway.locations=classpath:db/tax-migration",
+-                "spring.flyway.clean-disabled=true",
+-                "spring.flyway.baseline-on-migrate=false",
+-                "spring.jpa.hibernate.ddl-auto=validate",
+-                "spring.sql.init.mode=never",
+-                "spring.cloud.config.enabled=false",
+-                "spring.cloud.discovery.enabled=false",
+-                "spring.cloud.vault.enabled=false",
+-                "eureka.client.enabled=false",
+-                "management.tracing.enabled=false"
+-        })
++        webEnvironment = SpringBootTest.WebEnvironment.NONE)
++@ActiveProfiles("local")
+ class TaxPostgresqlSchemaContextTest {
+ 
+     @Autowired
+@@ -38,16 +38,23 @@ class TaxPostgresqlSchemaContextTest {
+     private TaxInvoiceRepository repository;
+ 
+     @Test
++    @DisplayName("Flyway 마이그레이션을 통해 tax_invoices 테이블이 생성되고 repository 조회가 정상 수행된다")
+     void cleanBaselineMigratesValidatesAndSupportsRepository() {
++        // 1. Flyway Migration Version History Verification
+         assertThat(jdbcTemplate.queryForObject("""
+                 SELECT COUNT(*) FROM flyway_schema_history
+                 WHERE version = '1' AND success = TRUE
+                 """, Integer.class)).isOne();
++
++        // 2. Information Schema Table Presence Verification
+         assertThat(jdbcTemplate.queryForObject("""
+                 SELECT COUNT(*) FROM information_schema.tables
+                 WHERE table_schema = 'public' AND table_name = 'tax_invoices'
+                 """, Integer.class)).isOne();
++
++        // 3. JPA Repository Basic Count Query Verification
+         assertThat(repository.count()).isZero();
+     }
+ }
+ 
++

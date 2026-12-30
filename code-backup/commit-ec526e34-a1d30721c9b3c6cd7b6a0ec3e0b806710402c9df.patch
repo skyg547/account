@@ -1,0 +1,218 @@
+diff --git a/config-server/src/main/java/com/ho/account/configserver/security/EncryptionEndpointSecurityFilter.java b/config-server/src/main/java/com/ho/account/configserver/security/EncryptionEndpointSecurityFilter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..611e74a7df0f9f254f419630aa1799090ec9b22b
+--- /dev/null
++++ b/config-server/src/main/java/com/ho/account/configserver/security/EncryptionEndpointSecurityFilter.java
+@@ -0,0 +1,83 @@
++package com.ho.account.configserver.security;
++
++import jakarta.servlet.FilterChain;
++import jakarta.servlet.ServletException;
++import jakarta.servlet.http.HttpServletRequest;
++import jakarta.servlet.http.HttpServletResponse;
++import java.io.IOException;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.core.Ordered;
++import org.springframework.core.annotation.Order;
++import org.springframework.stereotype.Component;
++import org.springframework.web.filter.OncePerRequestFilter;
++
++/**
++ * ==============================================================================
++ * Encryption Endpoint Security Filter (/encrypt, /decrypt 엔드포인트 보호 필터)
++ * ==============================================================================
++ * [Architecture & Security Contract]
++ * 1. Fail-Closed Endpoint-Disabled Default:
++ *    - 기본적으로 'spring.cloud.config.server.encrypt.enabled'는 false로 설정됩니다.
++ *    - 비인가자 또는 외부 네트워크에서 /encrypt, /decrypt 호출 시 404 (Not Found)를 반환하여
++ *      엔드포인트 자체를 외부에 노출하지 않습니다.
++ *
++ * 2. Authenticated Internal Access Control:
++ *    - 만약 내부 운영 목적 등으로 활성화된 경우, 오직 사전 승인되어 주입된 내부 인증 토큰
++ *      ('X-Config-Internal-Token')과 일치하는 요청만 허용하고,
++ *      누락되거나 불일치하는 익명/위조 요청은 401 Unauthorized로 fail-closed 차단합니다.
++ *
++ * 3. Health & Config Resolution Passthrough:
++ *    - /actuator/** (헬스체크/readiness) 및 /{name}/{profile} (클라이언트 설정 조회) 경로는
++ *      어떠한 간섭 없이 투명하게 패스스루(Passthrough)되어 무회귀를 보장합니다.
++ * ==============================================================================
++ */
++@Component
++@Order(Ordered.HIGHEST_PRECEDENCE)
++public class EncryptionEndpointSecurityFilter extends OncePerRequestFilter {
++
++    private final boolean encryptEnabled;
++    private final String internalToken;
++
++    public EncryptionEndpointSecurityFilter(
++            @Value("${spring.cloud.config.server.encrypt.enabled:false}") boolean encryptEnabled,
++            @Value("${config-server.internal-crypto-token:}") String internalToken) {
++        this.encryptEnabled = encryptEnabled;
++        this.internalToken = internalToken != null ? internalToken.trim() : "";
++    }
++
++    @Override
++    protected void doFilterInternal(
++            HttpServletRequest request,
++            HttpServletResponse response,
++            FilterChain filterChain) throws ServletException, IOException {
++
++        String path = request.getRequestURI();
++        if (isEncryptionPath(path)) {
++            if (!encryptEnabled) {
++                response.sendError(HttpServletResponse.SC_NOT_FOUND, "Encryption endpoints are disabled under fail-closed security policy.");
++                return;
++            }
++
++            if (internalToken.isEmpty()) {
++                response.sendError(HttpServletResponse.SC_FORBIDDEN, "Internal crypto token is not configured.");
++                return;
++            }
++
++            String providedToken = request.getHeader("X-Config-Internal-Token");
++            if (providedToken == null || !internalToken.equals(providedToken.trim())) {
++                response.sendError(HttpServletResponse.SC_UNAUTHORIZED, "Unauthorized access to encryption endpoint.");
++                return;
++            }
++        }
++
++        filterChain.doFilter(request, response);
++    }
++
++    private boolean isEncryptionPath(String path) {
++        if (path == null) {
++            return false;
++        }
++        return path.equals("/encrypt") || path.startsWith("/encrypt/")
++                || path.equals("/decrypt") || path.startsWith("/decrypt/");
++    }
++}
+\ No newline at end of file
+diff --git a/config-server/src/test/java/com/ho/account/configserver/ConfigServerApplicationTests.java b/config-server/src/test/java/com/ho/account/configserver/ConfigServerApplicationTests.java
+index f9fcd5b7763bf3b9d8a006ff0621b444e86d6405..a7336e0d2d7951092317c2412fa8676d585c52cb 100644
+--- a/config-server/src/test/java/com/ho/account/configserver/ConfigServerApplicationTests.java
++++ b/config-server/src/test/java/com/ho/account/configserver/ConfigServerApplicationTests.java
+@@ -10,8 +10,11 @@
+ import org.springframework.boot.test.context.SpringBootTest;
+ import org.springframework.boot.test.web.client.TestRestTemplate;
+ import org.springframework.core.ParameterizedTypeReference;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
+ import org.springframework.http.HttpMethod;
+ import org.springframework.http.HttpStatus;
++import org.springframework.http.MediaType;
+ import org.springframework.http.ResponseEntity;
+ 
+ @SpringBootTest(
+@@ -30,6 +33,31 @@ class ConfigServerApplicationTests {
+     @Autowired
+     private TestRestTemplate restTemplate;
+ 
++    @Test
++    void encryptAndDecryptEndpointsAreDisabledByDefault() {
++        HttpEntity<String> textRequest = new HttpEntity<>("ephemeralSecretValue");
++        ResponseEntity<String> encryptResponse = restTemplate.postForEntity("/encrypt", textRequest, String.class);
++        assertThat(encryptResponse.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
++
++        ResponseEntity<String> decryptResponse = restTemplate.postForEntity("/decrypt", textRequest, String.class);
++        assertThat(decryptResponse.getStatusCode()).isEqualTo(HttpStatus.NOT_FOUND);
++
++        // Boundary checks: empty body, JSON content type
++        HttpEntity<String> emptyRequest = new HttpEntity<>("");
++        assertThat(restTemplate.postForEntity("/encrypt", emptyRequest, String.class).getStatusCode())
++                .isEqualTo(HttpStatus.NOT_FOUND);
++        assertThat(restTemplate.postForEntity("/decrypt", emptyRequest, String.class).getStatusCode())
++                .isEqualTo(HttpStatus.NOT_FOUND);
++
++        HttpHeaders headers = new HttpHeaders();
++        headers.setContentType(MediaType.APPLICATION_JSON);
++        HttpEntity<String> jsonRequest = new HttpEntity<>("{\"data\":\"test\"}", headers);
++        assertThat(restTemplate.postForEntity("/encrypt", jsonRequest, String.class).getStatusCode())
++                .isEqualTo(HttpStatus.NOT_FOUND);
++        assertThat(restTemplate.postForEntity("/decrypt", jsonRequest, String.class).getStatusCode())
++                .isEqualTo(HttpStatus.NOT_FOUND);
++    }
++
+     @Test
+     void readinessIsUpWhenRepresentativeConfigurationCanBeRead() {
+         ResponseEntity<Map<String, Object>> response = restTemplate.exchange(
+diff --git a/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java b/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
+index 11af87ebac3d0242ce58c0071e32ca187cce7f7a..d56e5f0cb0c4d184b2c61554ff2573cd74080da7 100644
+--- a/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
++++ b/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
+@@ -64,6 +64,7 @@ void localDefaultsUseNativeRepositoryAndRepositoryAwareReadiness() {
+ 
+         assertThat(properties.getProperty("server.port")).isEqualTo("${SERVER_PORT:8888}");
+         assertThat(properties.getProperty("encrypt.key")).isEqualTo("${ENCRYPT_KEY}");
++        assertThat(properties.getProperty("spring.cloud.config.server.encrypt.enabled")).isEqualTo("false");
+         assertThat(properties.getProperty("spring.profiles.active"))
+                 .isEqualTo("${SPRING_PROFILES_ACTIVE:native}");
+         assertThat(properties.getProperty("spring.cloud.config.server.native.search-locations"))
+diff --git a/config-server/src/test/java/com/ho/account/configserver/security/ConfigServerEncryptionEndpointSecurityIntegrationTest.java b/config-server/src/test/java/com/ho/account/configserver/security/ConfigServerEncryptionEndpointSecurityIntegrationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ff3fd6bc35121c113ab765242025f44307af67a1
+--- /dev/null
++++ b/config-server/src/test/java/com/ho/account/configserver/security/ConfigServerEncryptionEndpointSecurityIntegrationTest.java
+@@ -0,0 +1,61 @@
++package com.ho.account.configserver.security;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.ho.account.configserver.ConfigServerApplication;
++import org.junit.jupiter.api.DisplayName;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.boot.test.web.client.TestRestTemplate;
++import org.springframework.http.HttpEntity;
++import org.springframework.http.HttpHeaders;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++
++@SpringBootTest(
++        classes = ConfigServerApplication.class,
++        webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT,
++        properties = {
++                "spring.profiles.active=native",
++                "spring.cloud.config.server.native.search-locations=classpath:/config-repository",
++                "spring.cloud.config.server.encrypt.enabled=true",
++                "config-server.internal-crypto-token=test-crypto-internal-token-12345",
++                "ENCRYPT_KEY=test-symmetric-key-for-unit-test-32bytes"
++        })
++class ConfigServerEncryptionEndpointSecurityIntegrationTest {
++
++    @Autowired
++    private TestRestTemplate restTemplate;
++
++    @Test
++    @DisplayName("인증 헤더가 없는 익명 요청은 401 Unauthorized로 거부된다")
++    void anonymousRequestIsRejectedWithUnauthorized() {
++        HttpEntity<String> request = new HttpEntity<>("secretData");
++        ResponseEntity<String> response = restTemplate.postForEntity("/encrypt", request, String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
++    }
++
++    @Test
++    @DisplayName("유효하지 않거나 변조된 토큰은 401 Unauthorized로 거부된다")
++    void invalidTokenIsRejectedWithUnauthorized() {
++        HttpHeaders headers = new HttpHeaders();
++        headers.set("X-Config-Internal-Token", "invalid-forged-token");
++        HttpEntity<String> request = new HttpEntity<>("secretData", headers);
++
++        ResponseEntity<String> response = restTemplate.postForEntity("/encrypt", request, String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.UNAUTHORIZED);
++    }
++
++    @Test
++    @DisplayName("정상적인 내부 인증 토큰을 가진 요청은 암복호화 엔드포인트 접근이 허용된다")
++    void validInternalTokenIsAllowed() {
++        HttpHeaders headers = new HttpHeaders();
++        headers.set("X-Config-Internal-Token", "test-crypto-internal-token-12345");
++        HttpEntity<String> request = new HttpEntity<>("secretData", headers);
++
++        ResponseEntity<String> response = restTemplate.postForEntity("/encrypt", request, String.class);
++        assertThat(response.getStatusCode()).isEqualTo(HttpStatus.OK);
++        assertThat(response.getBody()).isNotBlank();
++    }
++}
+\ No newline at end of file

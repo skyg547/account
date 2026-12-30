@@ -1,0 +1,40 @@
+diff --git a/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java b/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
+index b64f322f47a8b9c00d875e0eb7d6ca54ef2254bc..1859e0ae3b1ba2e862a417ec4f87635929100563 100644
+--- a/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
++++ b/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
+@@ -99,6 +99,20 @@ void devAndProdProfilesFailClosedWithoutRequiredCredentials() {
+         }
+     }
+ 
++    @Test
++    @DisplayName("JWT signing key 길이가 32바이트 미만인 경우 시작 시점에 Fail-Closed 예외를 발생시킨다")
++    void devAndProdProfilesFailClosedWithShortJwtSecret() {
++        for (String profile : new String[] {null, "local", "dev", "prod"}) {
++            String shortSecret = "short-key-less-than-32-bytes";
++            String internalToken = ephemeralValue();
++
++            assertThatThrownBy(() -> securityPolicyContext(profile, shortSecret, internalToken))
++                    .hasRootCauseInstanceOf(IllegalStateException.class)
++                    .hasRootCauseMessage(
++                            "Fail-Closed Security Violation: 'auth.jwt.secret' must be at least 32 bytes (256 bits) for HS256.");
++        }
++    }
++
+     @Test
+     @DisplayName("환경변수/프로퍼티를 주입받으면 dev 및 prod 프로파일도 정상적인 보안 구성을 유지한다")
+     void devAndProdProfilesSucceedWithInjectedCredentials() {
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
+index 81707d0d1262d0859b6760af37f67dbf1b5c3d57..19a395a9e606f613f3a10ede304e7bc50e0ba8b8 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
+@@ -37,6 +37,10 @@ public void validateFailClosedPolicy() {
+             throw new IllegalStateException(
+                     "Fail-Closed Security Violation: 'auth.jwt.secret' must be provided via AUTH_JWT_SECRET environment variable.");
+         }
++        if (jwt.getSecret().getBytes(java.nio.charset.StandardCharsets.UTF_8).length < 32) {
++            throw new IllegalStateException(
++                    "Fail-Closed Security Violation: 'auth.jwt.secret' must be at least 32 bytes (256 bits) for HS256.");
++        }
+         if (internalApi.getToken() == null || internalApi.getToken().isBlank()) {
+             throw new IllegalStateException(
+                     "Fail-Closed Security Violation: 'auth.internal-api.token' must be provided via AUTH_INTERNAL_API_TOKEN environment variable.");

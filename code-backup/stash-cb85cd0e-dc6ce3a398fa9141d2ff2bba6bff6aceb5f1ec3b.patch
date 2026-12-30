@@ -1,0 +1,355 @@
+diff --git a/tools/runtime-smoke.ps1 b/tools/runtime-smoke.ps1
+index 80ca7d47eb54e8ef12dfcabaf97bf374bf7a9e7e..09ccea193b85df1a4c1ec51727e5304e540009de 100644
+--- a/tools/runtime-smoke.ps1
++++ b/tools/runtime-smoke.ps1
+@@ -1,6 +1,6 @@
+ [CmdletBinding()]
+ param(
+-    [ValidateSet('Inventory', 'TaskContract', 'Packaging', 'Libraries', 'LocalJar', 'Frontend', 'All')]
++    [ValidateSet('Inventory', 'TaskContract', 'Packaging', 'Libraries', 'LocalJar', 'ProfileJar', 'Frontend', 'All')]
+     [string]$Mode = 'All',
+ 
+     [string]$OutputPath,
+@@ -151,6 +151,9 @@ function Get-ProjectClassification {
+     if ($ProjectPath -in @(':config-server', ':discovery', ':gateway')) {
+         return 'infra-server'
+     }
++    if ($ProjectPath -eq ':migration-runner') {
++        return 'cli'
++    }
+     if ($ProjectPath -match ':(api|mart-api|ecl-api)$') {
+         return 'api'
+     }
+@@ -187,6 +190,14 @@ function Get-GradleProjectPaths {
+ }
+ 
+ function Get-RuntimeInventory {
++    $rootContainerfile = Join-Path $repositoryRoot 'Containerfile'
++    $rootDevComposeText = Get-TextFileContent -Paths @(
++        (Join-Path $repositoryRoot 'docker-compose.yml')
++    )
++    $rootProdComposeText = Get-TextFileContent -Paths @(
++        (Join-Path $repositoryRoot 'compose.prod.yml')
++    )
++
+     $inventory = foreach ($projectPath in Get-GradleProjectPaths) {
+         $projectDirectory = Get-ProjectDirectory -ProjectPath $projectPath
+         $buildFile = Join-Path $projectDirectory 'build.gradle'
+@@ -213,6 +224,26 @@ function Get-RuntimeInventory {
+         }
+         $resourcePaths = @($resourceFiles | ForEach-Object { $_.FullName })
+         $resourceText = Get-TextFileContent -Paths $resourcePaths
++        $localResourceFiles = @(
++            $resourceFiles | Where-Object {
++                $_.Name -match '^application-local\.(yml|yaml|properties)$'
++            }
++        )
++        $localResourceText = Get-TextFileContent -Paths @(
++            $localResourceFiles | ForEach-Object { $_.FullName }
++        )
++        $localDocuments = @(
++            foreach ($resourceFile in $resourceFiles) {
++                $fileText = Get-TextFileContent -Paths @($resourceFile.FullName)
++                foreach ($document in @($fileText -split '(?m)^---\s*$')) {
++                    if ($document -match '(?m)^\s*(default|active):\s*local\s*$' -or
++                        $document -match '(?m)^\s*on-profile:\s*local\s*$') {
++                        $document
++                    }
++                }
++            }
++        )
++        $localDocumentText = $localDocuments -join "`n"
+ 
+         $classification = Get-ProjectClassification `
+             -ProjectPath $projectPath `
+@@ -222,6 +253,19 @@ function Get-RuntimeInventory {
+         $moduleDirectory = Join-Path $repositoryRoot $topLevelModule
+         $dockerfile = Join-Path $moduleDirectory 'Dockerfile'
+         $composeFile = Join-Path $moduleDirectory 'docker-compose.yml'
++        $projectSegments = $projectPath.TrimStart(':').Split(':')
++        $serviceName = if ($projectSegments.Count -eq 1) {
++            $projectSegments[0]
++        } elseif ($projectSegments[-1] -in @('api', 'batch')) {
++            "$($projectSegments[0])-$($projectSegments[-1])"
++        } elseif ($projectSegments[-1] -in @('mart-api', 'ecl-api')) {
++            "$($projectSegments[0])-api"
++        } elseif ($projectSegments[-1] -in @('mart-batch', 'ecl-batch')) {
++            "$($projectSegments[0])-batch"
++        } else {
++            $projectSegments -join '-'
++        }
++        $composeServicePattern = "(?m)^  $([regex]::Escape($serviceName)):\s*$"
+ 
+         [pscustomobject]@{
+             Project              = $projectPath
+@@ -231,10 +275,14 @@ function Get-RuntimeInventory {
+             BootApplications     = $applicationFiles.Count
+             BootApplicationNames = @($applicationFiles | ForEach-Object { $_.BaseName }) -join ', '
+             BootJarDisabled      = $buildText -match '(?s)bootJar\s*\{[^}]*enabled\s*=\s*false'
+-            H2Dependency         = $buildText -match 'com\.h2database:h2'
+-            PostgreSqlDependency = $buildText -match 'org\.postgresql:postgresql'
++            H2Dependency         = $buildText -match '(?m)^\s*(runtimeOnly|implementation|api)\s*(\(\s*)?[\x27\x22]com\.h2database:h2'
++            PostgreSqlDependency = $buildText -match '(?m)^\s*(runtimeOnly|implementation|api)\s*(\(\s*)?[\x27\x22]org\.postgresql:postgresql'
+             ExplicitH2Config     = $resourceText -match 'jdbc:h2:'
+-            ExplicitLocalProfile = $resourceText -match '(?m)^\s*(default|active):\s*local\s*$'
++            ExplicitLocalH2Config = $localResourceText -match 'jdbc:h2:' -or
++                $localDocumentText -match 'jdbc:h2:'
++            ExplicitLocalProfile = $localResourceFiles.Count -gt 0 -or
++                $localDocuments.Count -gt 0
++            LocalProfileFiles    = @($localResourceFiles | Select-Object -ExpandProperty Name)
+             ExplicitDevProfile   = @($resourceFiles | Where-Object {
+                     $_.Name -match '^application-dev\.(yml|yaml|properties)$'
+                 }).Count -gt 0 -or
+@@ -245,6 +293,9 @@ function Get-RuntimeInventory {
+                 $resourceText -match '(?m)on-profile:\s*prod\s*$'
+             ModuleDockerfile     = Test-Path -LiteralPath $dockerfile -PathType Leaf
+             ModuleCompose        = Test-Path -LiteralPath $composeFile -PathType Leaf
++            RootContainerfile    = Test-Path -LiteralPath $rootContainerfile -PathType Leaf
++            RootDevComposeService = $rootDevComposeText -match $composeServicePattern
++            RootProdComposeService = $rootProdComposeText -match $composeServicePattern
+         }
+     }
+ 
+@@ -259,12 +310,12 @@ function Convert-InventoryToMarkdown {
+     $lines.Add('| --- | --- | ---: | --- | --- | --- | --- |')
+ 
+     foreach ($item in $Inventory) {
+-        $h2 = if ($item.H2Dependency -and $item.ExplicitH2Config) {
+-            'dependency + config'
++        $h2 = if ($item.H2Dependency -and $item.ExplicitLocalH2Config) {
++            'runtime dependency + local config'
+         } elseif ($item.H2Dependency) {
+-            'dependency only'
+-        } elseif ($item.ExplicitH2Config) {
+-            'config only'
++            'runtime dependency only'
++        } elseif ($item.ExplicitLocalH2Config) {
++            'local config only'
+         } else {
+             '-'
+         }
+@@ -278,12 +329,18 @@ function Convert-InventoryToMarkdown {
+         } else {
+             '-'
+         }
+-        $container = if ($item.ModuleDockerfile -and $item.ModuleCompose) {
+-            'Dockerfile + Compose'
++        $container = if ($item.RootDevComposeService -and $item.RootProdComposeService) {
++            'root dev + prod'
++        } elseif ($item.RootDevComposeService) {
++            'root dev only'
++        } elseif ($item.RootProdComposeService) {
++            'root prod only'
++        } elseif ($item.ModuleDockerfile -and $item.ModuleCompose) {
++            'legacy module Dockerfile + Compose'
+         } elseif ($item.ModuleDockerfile) {
+-            'Dockerfile only'
++            'legacy module Dockerfile only'
+         } elseif ($item.ModuleCompose) {
+-            'Compose only'
++            'legacy module Compose only'
+         } else {
+             '-'
+         }
+@@ -303,7 +360,7 @@ function Test-TaskContract {
+ 
+     $runnable = @(
+         $Inventory | Where-Object {
+-            $_.Classification -in @('api', 'batch', 'infra-server', 'standalone-server')
++            $_.Classification -in @('api', 'batch', 'infra-server', 'standalone-server', 'cli')
+         }
+     )
+ 
+@@ -365,7 +422,7 @@ function Test-PackagingContract {
+ 
+     $runnable = @(
+         $Inventory | Where-Object {
+-            $_.Classification -in @('api', 'batch', 'infra-server', 'standalone-server')
++            $_.Classification -in @('api', 'batch', 'infra-server', 'standalone-server', 'cli')
+         }
+     )
+ 
+@@ -464,7 +521,8 @@ function Test-LibraryContract {
+ function Test-LocalJarContract {
+     param(
+         [object[]]$PackagingResults,
+-        [int]$TimeoutSeconds
++        [int]$TimeoutSeconds,
++        [bool]$ProfileOnly = $false
+     )
+ 
+     $javaCommand = Get-Command 'java.exe' -ErrorAction SilentlyContinue
+@@ -509,7 +567,9 @@ function Test-LocalJarContract {
+         }
+ 
+         $arguments = @('-jar', $jarPath[0])
+-        if ($package.Project -eq ':config-server') {
++        if ($package.Classification -eq 'cli') {
++            $arguments += '--list'
++        } elseif ($package.Project -eq ':config-server') {
+             $arguments += @(
+                 '--spring.profiles.active=native',
+                 '--server.port=0',
+@@ -539,56 +599,64 @@ function Test-LocalJarContract {
+                 '--management.tracing.enabled=false'
+             )
+         } else {
+-            $webApplicationType = if ($package.Project -in @(
+-                    ':budget:api',
+-                    ':internal-audit:api')) { 'servlet' } else { 'none' }
+             $arguments += @(
+                 '--spring.profiles.active=local',
+-                "--spring.main.web-application-type=$webApplicationType",
+                 '--server.port=0',
+-                '--spring.cloud.config.enabled=false',
+-                '--spring.config.on-not-found=ignore',
+-                '--spring.cloud.discovery.enabled=false',
+-                '--spring.cloud.loadbalancer.enabled=false',
+-                '--spring.cloud.vault.enabled=false',
+-                '--eureka.client.enabled=false',
+-                '--management.tracing.enabled=false',
+                 '--spring.batch.job.enabled=false'
+             )
+-            if ($package.Project -in @(
+-                    ':budget:api',
+-                    ':budget:batch',
+-                    ':internal-audit:api')) {
+-                $databaseName = $package.Project.TrimStart(':').Replace(':', '_').Replace('-', '_')
++            if (-not $ProfileOnly) {
++                $webApplicationType = if ($package.Classification -eq 'api') {
++                    'servlet'
++                } else {
++                    'none'
++                }
+                 $arguments += @(
+-                    '--spring.batch.jdbc.initialize-schema=always',
+-                    "--spring.datasource.url=jdbc:h2:mem:runtime_smoke_$databaseName;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE",
+-                    '--spring.datasource.driver-class-name=org.h2.Driver',
+-                    '--spring.datasource.username=sa',
+-                    '--spring.datasource.password=',
+-                    '--spring.jpa.hibernate.ddl-auto=validate',
+-                    '--spring.flyway.enabled=true'
+-                )
+-            } else {
+-                $arguments += @(
+-                    '--spring.batch.jdbc.initialize-schema=always',
+-                    '--spring.datasource.url=jdbc:h2:mem:runtime_smoke;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE',
+-                    '--spring.datasource.driver-class-name=org.h2.Driver',
+-                    '--spring.datasource.username=sa',
+-                    '--spring.datasource.password=',
+-                    '--spring.jpa.hibernate.ddl-auto=create-drop',
+-                    '--spring.flyway.enabled=false'
++                    "--spring.main.web-application-type=$webApplicationType",
++                    '--spring.cloud.config.enabled=false',
++                    '--spring.config.on-not-found=ignore',
++                    '--spring.cloud.discovery.enabled=false',
++                    '--spring.cloud.loadbalancer.enabled=false',
++                    '--spring.cloud.vault.enabled=false',
++                    '--eureka.client.enabled=false',
++                    '--management.tracing.enabled=false'
+                 )
++                if ($package.Project -in @(
++                        ':budget:api',
++                        ':budget:batch',
++                        ':internal-audit:api')) {
++                    $databaseName = $package.Project.TrimStart(':').Replace(':', '_').Replace('-', '_')
++                    $arguments += @(
++                        '--spring.batch.jdbc.initialize-schema=always',
++                        "--spring.datasource.url=jdbc:h2:mem:runtime_smoke_$databaseName;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE;DEFAULT_NULL_ORDERING=HIGH;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE",
++                        '--spring.datasource.driver-class-name=org.h2.Driver',
++                        '--spring.datasource.username=sa',
++                        '--spring.datasource.password=',
++                        '--spring.jpa.hibernate.ddl-auto=validate',
++                        '--spring.flyway.enabled=true'
++                    )
++                } else {
++                    $arguments += @(
++                        '--spring.batch.jdbc.initialize-schema=always',
++                        '--spring.datasource.url=jdbc:h2:mem:runtime_smoke;MODE=PostgreSQL;DB_CLOSE_DELAY=-1;DB_CLOSE_ON_EXIT=FALSE',
++                        '--spring.datasource.driver-class-name=org.h2.Driver',
++                        '--spring.datasource.username=sa',
++                        '--spring.datasource.password=',
++                        '--spring.jpa.hibernate.ddl-auto=create-drop',
++                        '--spring.flyway.enabled=false'
++                    )
++                }
+             }
+         }
+-        if ($package.Project -in @(':deposit:api', ':deposit:batch')) {
+-            $arguments += '--account.deposit.local-adapters.enabled=true'
+-        }
+-        if ($package.Project -in @(':reporting:api', ':reporting:batch')) {
+-            $arguments += '--account.reporting.persistence.mode=memory'
+-        }
+-        if ($package.Project -eq ':budget:api') {
+-            $arguments += '--auth.jwt.secret=runtime-smoke-budget-test-key-32-bytes-minimum'
++        if (-not $ProfileOnly) {
++            if ($package.Project -in @(':deposit:api', ':deposit:batch')) {
++                $arguments += '--account.deposit.local-adapters.enabled=true'
++            }
++            if ($package.Project -in @(':reporting:api', ':reporting:batch')) {
++                $arguments += '--account.reporting.persistence.mode=memory'
++            }
++            if ($package.Project -eq ':budget:api') {
++                $arguments += '--auth.jwt.secret=runtime-smoke-budget-test-key-32-bytes-minimum'
++            }
+         }
+         $result = Invoke-ProcessCaptureWithTimeout `
+             -FilePath $javaCommand.Source `
+@@ -598,10 +666,15 @@ function Test-LocalJarContract {
+ 
+         $combined = ($result.StdOut + "`n" + $result.StdErr).Trim()
+         $started = $combined -match '(?m)^.*Started .* in [0-9.]+ seconds'
++        $cliSucceeded = $package.Classification -eq 'cli' -and
++            $result.ExitCode -eq 0 -and
++            $combined -match '(?m)^\S+\s+(READY|BLOCKED)\s*$'
+         [pscustomobject]@{
+             Project        = $package.Project
+             Classification = $package.Classification
+-            Status         = if ($result.ExitCode -eq 0 -and $started) {
++            Status         = if ($cliSucceeded) {
++                'PASS_EXITED'
++            } elseif ($result.ExitCode -eq 0 -and $started) {
+                 'PASS_EXITED'
+             } elseif ($result.ExitCode -eq 0) {
+                 'FAIL_NO_START_MARKER'
+@@ -657,7 +730,7 @@ $runtimeInventory = $null
+ $packagingResults = $null
+ $report = [ordered]@{}
+ 
+-if ($Mode -in @('Inventory', 'TaskContract', 'Packaging', 'Libraries', 'LocalJar', 'All')) {
++if ($Mode -in @('Inventory', 'TaskContract', 'Packaging', 'Libraries', 'LocalJar', 'ProfileJar', 'All')) {
+     $runtimeInventory = Get-RuntimeInventory
+     if ($projectFilter.Count -gt 0) {
+         $runtimeInventory = @(
+@@ -675,7 +748,7 @@ if ($Mode -in @('Inventory', 'All')) {
+ if ($Mode -in @('TaskContract', 'All')) {
+     $report.TaskContract = Test-TaskContract -Inventory $runtimeInventory
+ }
+-if ($Mode -eq 'LocalJar' -and $PackagingResultPath) {
++if ($Mode -in @('LocalJar', 'ProfileJar') -and $PackagingResultPath) {
+     $resolvedPackagingResult = if ([System.IO.Path]::IsPathRooted($PackagingResultPath)) {
+         [System.IO.Path]::GetFullPath($PackagingResultPath)
+     } else {
+@@ -691,7 +764,7 @@ if ($Mode -eq 'LocalJar' -and $PackagingResultPath) {
+     if ($packagingResults.Count -eq 0) {
+         throw "Packaging result contains no Packaging entries: $resolvedPackagingResult"
+     }
+-} elseif ($Mode -in @('Packaging', 'LocalJar', 'All')) {
++} elseif ($Mode -in @('Packaging', 'LocalJar', 'ProfileJar', 'All')) {
+     $packagingResults = Test-PackagingContract -Inventory $runtimeInventory
+ }
+ if ($Mode -in @('Packaging', 'All')) {
+@@ -705,6 +778,12 @@ if ($Mode -in @('LocalJar', 'All')) {
+         -PackagingResults $packagingResults `
+         -TimeoutSeconds $StartupTimeoutSeconds
+ }
++if ($Mode -in @('ProfileJar', 'All')) {
++    $report.ProfileJar = Test-LocalJarContract `
++        -PackagingResults $packagingResults `
++        -TimeoutSeconds $StartupTimeoutSeconds `
++        -ProfileOnly $true
++}
+ if ($Mode -in @('Frontend', 'All')) {
+     $report.Frontend = Test-FrontendContract
+ }

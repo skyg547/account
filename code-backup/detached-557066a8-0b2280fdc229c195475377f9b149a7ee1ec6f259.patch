@@ -1,0 +1,13 @@
+diff --git a/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java b/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
+index 0663822fb0a16a7314f4c0b78a41abaeaf7714a7..7d82a706da58ca2819d48351e2fa2ae4b8ff13fe 100644
+--- a/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
++++ b/config-server/src/test/java/com/ho/account/configserver/ConfigServerConfigurationPolicyTest.java
+@@ -66,6 +66,8 @@ void localDefaultsUseNativeRepositoryAndRepositoryAwareReadiness() {
+         assertThat(properties.getProperty("encrypt.key")).isEqualTo("${ENCRYPT_KEY:account-config-server-secret-key}");
+         assertThat(properties.getProperty("spring.profiles.active"))
+                 .isEqualTo("${SPRING_PROFILES_ACTIVE:native}");
++        assertThat(properties.getProperty("spring.cloud.config.server.encrypt.enabled"))
++                .isEqualTo("${CONFIG_SERVER_ENCRYPT_ENDPOINT_ENABLED:false}");
+         assertThat(properties.getProperty("spring.cloud.config.server.native.search-locations"))
+                 .isEqualTo("${CONFIG_REPO_LOCATION:file:./config-repo}");
+         assertThat(properties.getProperty("spring.cloud.config.server.health.repositories.master-data.name"))

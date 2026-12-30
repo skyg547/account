@@ -1,0 +1,476 @@
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/DifferenceReasonCodeCommand.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/DifferenceReasonCodeCommand.java
+index d45b94120b66dbac4fd5b5a964076d06c5fb2191..b5d24ffdf319532d0f8d5d5477869eb167e9d642 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/DifferenceReasonCodeCommand.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/DifferenceReasonCodeCommand.java
+@@ -1,5 +1,7 @@
+ package com.ho.account.reconciliation.application.port.in;
+ 
++import java.util.Optional;
++
+ /**
+  * 대사 차이 사유 코드 생성/수정 유즈케이스 입력값입니다.
+  *
+@@ -16,7 +18,7 @@ public record DifferenceReasonCodeCommand(
+     public DifferenceReasonCodeCommand {
+         code = requireText(code, "code");
+         name = requireText(name, "name");
+-        description = trimToNull(description);
++        description = optionalText(description).orElse(null);
+     }
+ 
+     private static String requireText(String value, String fieldName) {
+@@ -26,10 +28,10 @@ private static String requireText(String value, String fieldName) {
+         return value.trim();
+     }
+ 
+-    private static String trimToNull(String value) {
++    private static Optional<String> optionalText(String value) {
+         if (value == null || value.isBlank()) {
+-            return null;
++            return Optional.empty();
+         }
+-        return value.trim();
++        return Optional.of(value.trim());
+     }
+ }
+\ No newline at end of file
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationRuleCommand.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationRuleCommand.java
+index 322322eb421eb0218785bf4b598a771a71238d40..155932a4391d2b47f6d6edb4101dc59582813b8b 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationRuleCommand.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationRuleCommand.java
+@@ -3,6 +3,7 @@
+ import com.ho.account.reconciliation.domain.ReconciliationRule;
+ import java.math.BigDecimal;
+ import java.util.Objects;
++import java.util.Optional;
+ 
+ /**
+  * 대사 규칙 생성/수정 유즈케이스 입력값입니다.
+@@ -24,7 +25,7 @@ public record ReconciliationRuleCommand(
+             throw new IllegalArgumentException("reconciliationUnitId must be greater than zero");
+         }
+         name = requireText(name, "name");
+-        ruleDefinitionJson = trimToNull(ruleDefinitionJson);
++        ruleDefinitionJson = optionalText(ruleDefinitionJson).orElse(null);
+         toleranceType = Objects.requireNonNull(toleranceType, "toleranceType is required");
+         priority = Objects.requireNonNull(priority, "priority is required");
+         if (priority < 0) {
+@@ -39,10 +40,10 @@ private static String requireText(String value, String fieldName) {
+         return value.trim();
+     }
+ 
+-    private static String trimToNull(String value) {
++    private static Optional<String> optionalText(String value) {
+         if (value == null || value.isBlank()) {
+-            return null;
++            return Optional.empty();
+         }
+-        return value.trim();
++        return Optional.of(value.trim());
+     }
+ }
+\ No newline at end of file
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationUnitCommand.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationUnitCommand.java
+index 92e9a5ec2c2b0d4e04c98addf4517196e4ff0d0d..1187c00fe086a0ccb87e18834acfa69b952774d7 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationUnitCommand.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/in/ReconciliationUnitCommand.java
+@@ -2,6 +2,7 @@
+ 
+ import com.ho.account.reconciliation.domain.ReconciliationUnit;
+ import java.util.Objects;
++import java.util.Optional;
+ 
+ /**
+  * 대사 단위 생성/수정 유즈케이스 입력값입니다.
+@@ -19,10 +20,10 @@ public record ReconciliationUnitCommand(
+ ) {
+     public ReconciliationUnitCommand {
+         name = requireText(name, "name");
+-        description = trimToNull(description);
++        description = optionalText(description).orElse(null);
+         frequency = Objects.requireNonNull(frequency, "frequency is required");
+         reconciliationType = Objects.requireNonNull(reconciliationType, "reconciliationType is required");
+-        criteriaJson = trimToNull(criteriaJson);
++        criteriaJson = optionalText(criteriaJson).orElse(null);
+     }
+ 
+     private static String requireText(String value, String fieldName) {
+@@ -32,10 +33,10 @@ private static String requireText(String value, String fieldName) {
+         return value.trim();
+     }
+ 
+-    private static String trimToNull(String value) {
++    private static Optional<String> optionalText(String value) {
+         if (value == null || value.isBlank()) {
+-            return null;
++            return Optional.empty();
+         }
+-        return value.trim();
++        return Optional.of(value.trim());
+     }
+ }
+\ No newline at end of file
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/out/ExternalReconSnapshotRequest.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/out/ExternalReconSnapshotRequest.java
+index a521ce1d3bcc0221435281161f19c9f1c68cc4b4..deb7ddf53b3143565ca95cb36e5461a2de572285 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/out/ExternalReconSnapshotRequest.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/application/port/out/ExternalReconSnapshotRequest.java
+@@ -3,6 +3,7 @@
+ import java.time.LocalDate;
+ import java.util.Locale;
+ import java.util.Objects;
++import java.util.Optional;
+ 
+ public record ExternalReconSnapshotRequest(
+         String unitId,
+@@ -20,9 +21,9 @@ public record ExternalReconSnapshotRequest(
+         unitId = requiredText(unitId, "unitId");
+         stageCode = requiredText(stageCode, "stageCode").toUpperCase(Locale.ROOT);
+         reconciliationDate = Objects.requireNonNull(reconciliationDate, "reconciliationDate must not be null");
+-        productCode = optionalText(productCode);
+-        currencyCode = optionalText(currencyCode);
+-        legalEntityCode = optionalText(legalEntityCode);
++        productCode = optionalText(productCode).orElse(null);
++        currencyCode = optionalText(currencyCode).orElse(null);
++        legalEntityCode = optionalText(legalEntityCode).orElse(null);
+     }
+ 
+     public static ExternalReconSnapshotRequest of(
+@@ -50,10 +51,10 @@ private static String requiredText(String value, String fieldName) {
+         return value.trim();
+     }
+ 
+-    private static String optionalText(String value) {
++    private static Optional<String> optionalText(String value) {
+         if (value == null || value.isBlank()) {
+-            return null;
++            return Optional.empty();
+         }
+-        return value.trim();
++        return Optional.of(value.trim());
+     }
+ }
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/domain/ReconciliationAdjustmentPolicy.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/domain/ReconciliationAdjustmentPolicy.java
+index d05c3f4b8fb9d16b6e09eeae9948d8b934069fec..bd7a8613629f826118c47822e87c9c1491f7fb6d 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/domain/ReconciliationAdjustmentPolicy.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/domain/ReconciliationAdjustmentPolicy.java
+@@ -62,15 +62,6 @@ private IllegalArgumentException missingAccountCodes(ReconciliationUnit unit) {
+                 + " requires adjustmentDebitAccountCode and adjustmentCreditAccountCode in criteriaJson.");
+     }
+ 
+-    private String readText(JsonNode root, String fieldName) {
+-        JsonNode node = root.get(fieldName);
+-        if (node == null || node.isNull()) {
+-            return null;
+-        }
+-        String text = node.asText();
+-        return (text == null || text.isBlank()) ? null : text.trim();
+-    }
+-
+     /**
+      * 조정 계정 코드 쌍을 담는 레코드
+      */
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/AutomatedMatchingEngine.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/AutomatedMatchingEngine.java
+index 9cbdafdb73800c9c82e8020a412024441f81dcd1..48889d2f0a0223f85cd54016ff74b9e8a44f2295 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/AutomatedMatchingEngine.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/AutomatedMatchingEngine.java
+@@ -15,6 +15,7 @@
+ import java.util.Locale;
+ import java.util.NavigableMap;
+ import java.util.Objects;
++import java.util.Optional;
+ import java.util.Set;
+ import java.util.TreeMap;
+ 
+@@ -148,10 +149,10 @@ public List<MatchResult> match(List<BankStatement> statements, List<JournalDetai
+                 }
+ 
+                 JournalDetailSummary detail = candidate.detail();
+-                String matchReason = resolveMatchReason(stmt, detail, options);
+-                if (matchReason != null) {
++                Optional<String> matchReason = resolveMatchReason(stmt, detail, options);
++                if (matchReason.isPresent()) {
+                     matchedDetailIndexes.add(candidate.index());
+-                    results.add(new MatchResult(stmt, detail, true, matchReason));
++                    results.add(new MatchResult(stmt, detail, true, matchReason.get()));
+                     found = true;
+                     break;
+                 }
+@@ -167,11 +168,11 @@ private NavigableMap<BigDecimal, List<IndexedDetail>> indexDetailsBySignedAmount
+         NavigableMap<BigDecimal, List<IndexedDetail>> index = new TreeMap<>();
+         for (int detailIndex = 0; detailIndex < details.size(); detailIndex++) {
+             JournalDetailSummary detail = details.get(detailIndex);
+-            BigDecimal signedAmount = detailAmount(detail);
+-            if (signedAmount == null) {
++            Optional<BigDecimal> signedAmount = detailAmount(detail);
++            if (signedAmount.isEmpty()) {
+                 continue;
+             }
+-            index.computeIfAbsent(signedAmount, ignored -> new ArrayList<>())
++            index.computeIfAbsent(signedAmount.get(), ignored -> new ArrayList<>())
+                     .add(new IndexedDetail(detailIndex, detail));
+         }
+         return index;
+@@ -194,74 +195,74 @@ private List<IndexedDetail> candidateDetails(BankStatement stmt, MatchOptions op
+         return candidates;
+     }
+ 
+-    private String resolveMatchReason(BankStatement stmt, JournalDetailSummary detail, MatchOptions options) {
++    private Optional<String> resolveMatchReason(BankStatement stmt, JournalDetailSummary detail, MatchOptions options) {
+         BigDecimal stmtAmount = statementAmount(stmt);
+-        BigDecimal detailAmount = detailAmount(detail);
+-        if (stmtAmount == null || detailAmount == null) {
+-            return null;
++        Optional<BigDecimal> detailAmountOpt = detailAmount(detail);
++        if (stmtAmount == null || detailAmountOpt.isEmpty()) {
++            return Optional.empty();
+         }
++        BigDecimal detailAmount = detailAmountOpt.get();
+ 
+         BigDecimal amountDifference = stmtAmount.subtract(detailAmount).abs();
+         if (amountDifference.compareTo(options.getAmountTolerance()) > 0) {
+-            return null;
++            return Optional.empty();
+         }
+ 
+         if (options.isUseSlipNoMatch() && containsNormalized(stmt.getDescription(), detail.getSlipNo())) {
+-            return SLIP_NO_MATCH;
++            return Optional.of(SLIP_NO_MATCH);
+         }
+ 
+         if (options.isUseAccountNoMatch() && sameAccountNo(stmt.getAccountNo(), detail.getAccountNo())) {
+-            return ACCOUNT_NO_MATCH;
++            return Optional.of(ACCOUNT_NO_MATCH);
+         }
+ 
+         if (options.isUseDescriptionMatch()
+                 && (containsNormalized(stmt.getDescription(), detail.getDetailDescription())
+                 || containsNormalized(stmt.getDescription(), detail.getHeaderDescription()))) {
+-            return COMPLEX_DESCRIPTION_MATCH;
++            return Optional.of(COMPLEX_DESCRIPTION_MATCH);
+         }
+ 
+         LocalDate stmtDate = stmt.getTransactionDate();
+         LocalDate glDate = detail.getAccountingDate();
+         if (stmtDate == null || glDate == null) {
+-            return null;
++            return Optional.empty();
+         }
+ 
+         long dateDifference = Math.abs(ChronoUnit.DAYS.between(stmtDate, glDate));
+         if (dateDifference > options.getDateToleranceDays()) {
+-            return null;
++            return Optional.empty();
+         }
+ 
+-        return amountDifference.compareTo(BigDecimal.ZERO) == 0 && dateDifference == 0
++        return Optional.of(amountDifference.compareTo(BigDecimal.ZERO) == 0 && dateDifference == 0
+                 ? EXACT_DATE_AMOUNT_MATCH
+-                : TOLERANCE_DATE_AMOUNT_MATCH;
++                : TOLERANCE_DATE_AMOUNT_MATCH);
+     }
+ 
+     private boolean containsNormalized(String source, String token) {
+         String normalizedSource = normalizeText(source);
+         String normalizedToken = normalizeText(token);
+-        return normalizedSource != null && normalizedToken != null
++        return !normalizedSource.isBlank() && !normalizedToken.isBlank()
+                 && normalizedSource.contains(normalizedToken);
+     }
+ 
+     private boolean sameAccountNo(String left, String right) {
+         String normalizedLeft = normalizeAccountNo(left);
+         String normalizedRight = normalizeAccountNo(right);
+-        return normalizedLeft != null && normalizedLeft.equals(normalizedRight);
++        return !normalizedLeft.isBlank() && !normalizedRight.isBlank() && normalizedLeft.equals(normalizedRight);
+     }
+ 
+     private String normalizeText(String value) {
+         if (value == null || value.isBlank()) {
+-            return null;
++            return "";
+         }
+         return value.trim().toUpperCase(Locale.ROOT);
+     }
+ 
+     private String normalizeAccountNo(String value) {
+         if (value == null || value.isBlank()) {
+-            return null;
++            return "";
+         }
+-        String normalized = value.replaceAll("[^A-Za-z0-9]", "").toUpperCase(Locale.ROOT);
+-        return normalized.isBlank() ? null : normalized;
++        return value.replaceAll("[^A-Za-z0-9]", "").toUpperCase(Locale.ROOT);
+     }
+ 
+     private BigDecimal statementAmount(BankStatement statement) {
+@@ -276,12 +277,15 @@ private BigDecimal statementAmount(BankStatement statement) {
+         return BigDecimal.ZERO;
+     }
+ 
+-    private BigDecimal detailAmount(JournalDetailSummary detail) {
++    private Optional<BigDecimal> detailAmount(JournalDetailSummary detail) {
++        if (detail == null) {
++            return Optional.empty();
++        }
+         BigDecimal amount = detail.getBaseAmount() != null ? detail.getBaseAmount() : detail.getAmount();
+         if (amount == null) {
+-            return null;
++            return Optional.empty();
+         }
+-        return detail.getSide() == JournalSide.CREDIT ? amount.negate() : amount;
++        return Optional.of(detail.getSide() == JournalSide.CREDIT ? amount.negate() : amount);
+     }
+ 
+     private BigDecimal zeroIfNull(BigDecimal amount) {
+@@ -363,7 +367,7 @@ public List<SubsetMatchResult> matchSubsetSum(
+                 }
+                 BigDecimal detailSum = detailSub.stream()
+                         .map(this::detailAmount)
+-                        .filter(Objects::nonNull)
++                        .flatMap(Optional::stream)
+                         .reduce(BigDecimal.ZERO, BigDecimal::add);
+ 
+                 if (stmtSum.compareTo(detailSum) == 0 && stmtSum.compareTo(BigDecimal.ZERO) != 0) {
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/ReconciliationExecutionService.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/ReconciliationExecutionService.java
+index e156c2e749aaec7bd26863538e273d8ec59be3dd..42dbe107b2674ba66f2e400d18132c8d790afaa7 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/ReconciliationExecutionService.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/service/ReconciliationExecutionService.java
+@@ -25,6 +25,7 @@
+ import java.math.BigDecimal;
+ import java.time.LocalDate;
+ import java.util.List;
++import java.util.Optional;
+ import java.util.stream.Collectors;
+ 
+ /**
+@@ -274,9 +275,9 @@ private ReconciliationSnapshot buildSourceSnapshot(ReconciliationUnit reconcilia
+                         String.valueOf(reconciliationUnit.getId()),
+                         com.ho.account.reconciliation.application.port.out.ExternalReconSnapshotRequest.SOURCE_STAGE,
+                         reconciliationDate,
+-                        readText(root, "sourceProductCode"),
+-                        readText(root, "sourceCurrencyCode"),
+-                        readText(root, "legalEntityCode")
++                        readOptionalText(root, "sourceProductCode").orElse(null),
++                        readOptionalText(root, "sourceCurrencyCode").orElse(null),
++                        readOptionalText(root, "legalEntityCode").orElse(null)
+                 )
+         );
+ 
+@@ -289,8 +290,8 @@ private ReconciliationSnapshot buildSourceSnapshot(ReconciliationUnit reconcilia
+ 
+     private ReconciliationSnapshot buildTargetSnapshot(ReconciliationUnit reconciliationUnit, LocalDate reconciliationDate) {
+         JsonNode root = parseCriteriaJson(reconciliationUnit);
+-        String targetAccountCode = readText(root, "targetAccountCode");
+-        String sideStr = readText(root, "targetSide");
++        String targetAccountCode = readOptionalText(root, "targetAccountCode").orElse(null);
++        String sideStr = readOptionalText(root, "targetSide").orElse(null);
+         JournalSide targetSide = sideStr != null && !sideStr.isBlank() ? JournalSide.valueOf(sideStr.trim().toUpperCase()) : JournalSide.DEBIT;
+ 
+         JournalDetailAggregateSummary aggregate = journalQueryPort.getJournalDetailAggregateByAccount(
+@@ -310,16 +311,16 @@ private ReconciliationSnapshot buildTargetSnapshot(ReconciliationUnit reconcilia
+         return new ReconciliationSnapshot((int) detailCount, totalAmount);
+     }
+ 
+-    private String readText(JsonNode root, String fieldName) {
++    private Optional<String> readOptionalText(JsonNode root, String fieldName) {
+         JsonNode node = root.get(fieldName);
+         if (node == null || node.isNull()) {
+-            return null;
++            return Optional.empty();
+         }
+         String text = node.asText();
+         if (text == null || text.isBlank()) {
+-            return null;
++            return Optional.empty();
+         }
+-        return text.trim();
++        return Optional.of(text.trim());
+     }
+ 
+     private JsonNode parseCriteriaJson(ReconciliationUnit reconciliationUnit) {
+@@ -342,9 +343,9 @@ private List<ReconciliationItem> buildSourceItems(ReconciliationUnit reconciliat
+                         String.valueOf(reconciliationUnit.getId()),
+                         com.ho.account.reconciliation.application.port.out.ExternalReconSnapshotRequest.SOURCE_STAGE,
+                         reconciliationDate,
+-                        readText(root, "sourceProductCode"),
+-                        readText(root, "sourceCurrencyCode"),
+-                        readText(root, "legalEntityCode")
++                        readOptionalText(root, "sourceProductCode").orElse(null),
++                        readOptionalText(root, "sourceCurrencyCode").orElse(null),
++                        readOptionalText(root, "legalEntityCode").orElse(null)
+                 )
+         );
+         if (items != null && !items.isEmpty()) {
+@@ -355,8 +356,8 @@ private List<ReconciliationItem> buildSourceItems(ReconciliationUnit reconciliat
+                     "SUMMARY-SRC-" + reconciliationUnit.getId(),
+                     reconciliationDate,
+                     "SUMMARY",
+-                    readText(root, "legalEntityCode"),
+-                    readText(root, "sourceProductCode"),
++                    readOptionalText(root, "legalEntityCode").orElse(null),
++                    readOptionalText(root, "sourceProductCode").orElse(null),
+                     snapshot.amount(),
+                     reconciliationUnit.getName()
+             ));
+@@ -366,7 +367,7 @@ private List<ReconciliationItem> buildSourceItems(ReconciliationUnit reconciliat
+ 
+     private List<ReconciliationItem> buildTargetItems(ReconciliationUnit reconciliationUnit, LocalDate reconciliationDate, ReconciliationSnapshot snapshot) {
+         JsonNode root = parseCriteriaJson(reconciliationUnit);
+-        String targetAccountCode = readText(root, "targetAccountCode");
++        String targetAccountCode = readOptionalText(root, "targetAccountCode").orElse(null);
+         List<String> accountCodes = targetAccountCode != null && !targetAccountCode.isBlank() ? List.of(targetAccountCode) : List.of();
+         List<JournalDetailSummary> details = journalQueryPort.getJournalDetailsByAccountCodes(
+                 reconciliationDate, reconciliationDate, accountCodes
+@@ -442,8 +443,7 @@ private Long createAdjustmentJournalEntry(LocalDate accountingDate, BigDecimal a
+                                               ReconciliationDifference difference) {
+         ReconciliationUnit unit = run.getReconciliationUnit();
+         JsonNode root = parseCriteriaJson(unit);
+-        String currencyCode = readText(root, "adjustmentCurrencyCode");
+-        currencyCode = currencyCode != null ? currencyCode : "KRW";
++        String currencyCode = readOptionalText(root, "adjustmentCurrencyCode").orElse("KRW");
+         String sourceDocumentId = buildAdjustmentSourceDocumentId(run, difference, accountingDate, amount, accountCodes);
+ 
+         JournalEntryCommand command = new JournalEntryCommand(
+diff --git a/reconciliation/core/src/test/java/com/ho/account/reconciliation/service/AutomatedMatchingEngineTest.java b/reconciliation/core/src/test/java/com/ho/account/reconciliation/service/AutomatedMatchingEngineTest.java
+index 68899433189b66245a0eccc7c836aadd4421069e..7f8870f0f9b944f491dced2087535a8e65e9ccb2 100644
+--- a/reconciliation/core/src/test/java/com/ho/account/reconciliation/service/AutomatedMatchingEngineTest.java
++++ b/reconciliation/core/src/test/java/com/ho/account/reconciliation/service/AutomatedMatchingEngineTest.java
+@@ -240,16 +240,29 @@ void matchSubsetSumSucceedsForNMStatementsAndJournalDetails() {
+     }
+ 
+     @Test
+-    void matchSubsetSumReturnsEmptyWhenNoSubsetMatches() {
+-        BankStatement stmt1 = bankStatement("30000.00", "0.00", LocalDate.of(2026, 5, 12));
+-        JournalDetailSummary detail1 = journalDetail("40000.00", LocalDate.of(2026, 5, 12));
+-
+-        List<AutomatedMatchingEngine.SubsetMatchResult> results = matchingEngine.matchSubsetSum(
+-                List.of(stmt1),
+-                List.of(detail1),
+-                3);
++    void matchRejectsNullArgumentsFailFast() {
++        assertThatThrownBy(() -> matchingEngine.match(null, List.of()))
++                .isInstanceOf(NullPointerException.class)
++                .hasMessageContaining("statements must not be null");
++
++        assertThatThrownBy(() -> matchingEngine.match(List.of(), null))
++                .isInstanceOf(NullPointerException.class)
++                .hasMessageContaining("details must not be null");
++
++        assertThatThrownBy(() -> matchingEngine.match(List.of(), List.of(), null))
++                .isInstanceOf(NullPointerException.class)
++                .hasMessageContaining("options must not be null");
++    }
+ 
+-        assertThat(results).isEmpty();
++    @Test
++    void matchSubsetSumRejectsNullArgumentsFailFast() {
++        assertThatThrownBy(() -> matchingEngine.matchSubsetSum(null, List.of(), 3))
++                .isInstanceOf(NullPointerException.class)
++                .hasMessageContaining("statements must not be null");
++
++        assertThatThrownBy(() -> matchingEngine.matchSubsetSum(List.of(), null, 3))
++                .isInstanceOf(NullPointerException.class)
++                .hasMessageContaining("details must not be null");
+     }
+ 
+     private BankStatement bankStatement(String depositAmount, String withdrawalAmount, LocalDate transactionDate) {

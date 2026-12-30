@@ -1,0 +1,1679 @@
+diff --git a/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/kafka/JournalKafkaRecoveryConfiguration.java b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/kafka/JournalKafkaRecoveryConfiguration.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8615eb428636da40aa5cf041aa6e8156661cafc8
+--- /dev/null
++++ b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/kafka/JournalKafkaRecoveryConfiguration.java
+@@ -0,0 +1,50 @@
++package com.ho.account.journalledger.adapter.in.kafka;
++
++import org.apache.kafka.common.TopicPartition;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.context.annotation.Bean;
++import org.springframework.context.annotation.Configuration;
++import org.springframework.kafka.core.KafkaOperations;
++import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
++import org.springframework.kafka.listener.DefaultErrorHandler;
++import org.springframework.util.backoff.FixedBackOff;
++
++/** Explicit retry and dead-letter policy for journal Kafka listener failures. */
++@Configuration(proxyBeanMethods = false)
++public class JournalKafkaRecoveryConfiguration {
++
++    @Bean
++    DeadLetterPublishingRecoverer journalDeadLetterPublishingRecoverer(
++            KafkaOperations<Object, Object> kafkaOperations,
++            @Value("${journal-ledger.kafka.recovery.dlt-suffix:.DLT}") String dltSuffix) {
++        if (dltSuffix == null || dltSuffix.isBlank()) {
++            throw new IllegalArgumentException("Kafka DLT suffix must not be blank");
++        }
++        DeadLetterPublishingRecoverer recoverer = new DeadLetterPublishingRecoverer(
++                kafkaOperations,
++                (record, exception) -> new TopicPartition(
++                        record.topic() + dltSuffix,
++                        record.partition()));
++        // A failed DLT publish must not acknowledge and lose the original economic event.
++        recoverer.setFailIfSendResultIsError(true);
++        return recoverer;
++    }
++
++    @Bean
++    DefaultErrorHandler journalKafkaErrorHandler(
++            DeadLetterPublishingRecoverer recoverer,
++            @Value("${journal-ledger.kafka.recovery.retry-interval-ms:1000}") long retryIntervalMs,
++            @Value("${journal-ledger.kafka.recovery.max-retries:2}") long maxRetries) {
++        if (retryIntervalMs < 0 || retryIntervalMs > 60_000 || maxRetries < 0 || maxRetries > 10) {
++            throw new IllegalArgumentException(
++                    "Kafka retry interval must be 0..60000ms and max retries must be 0..10");
++        }
++        DefaultErrorHandler errorHandler = new DefaultErrorHandler(
++                recoverer,
++                new FixedBackOff(retryIntervalMs, maxRetries));
++        // Retain the failed record for bounded in-memory redelivery, then invoke the DLT recoverer.
++        errorHandler.setSeekAfterError(false);
++        errorHandler.setAckAfterHandle(true);
++        return errorHandler;
++    }
++}
+diff --git a/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListener.java b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListener.java
+index 0ccb2af8f80ab30c8230d99bc41fa55dec81d5a5..3968d525e6565ff0ba17d4930ac3112c5048880f 100644
+--- a/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListener.java
++++ b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListener.java
+@@ -1,9 +1,13 @@
+ package com.ho.account.journalledger.adapter.in.kafka;
+ 
+ import com.ho.account.journalledger.application.port.in.JournalUseCase;
+-import lombok.RequiredArgsConstructor;
++import com.ho.account.journalledger.application.port.in.KafkaJournalEventUseCase;
+ import lombok.extern.slf4j.Slf4j;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.kafka.support.KafkaHeaders;
+ import org.springframework.kafka.annotation.KafkaListener;
++import org.springframework.messaging.handler.annotation.Header;
++import org.springframework.messaging.handler.annotation.Payload;
+ import org.springframework.stereotype.Component;
+ 
+ import java.time.LocalDate;
+@@ -16,42 +20,90 @@
+  */
+ @Slf4j
+ @Component
+-@RequiredArgsConstructor
+ public class KafkaTransactionListener {
+ 
+     private static final String KAFKA_MAKER = "service:journal-kafka-maker";
+ 
+-    private final JournalUseCase journalUseCase;
++    private final KafkaJournalEventUseCase kafkaJournalEventUseCase;
++    private final JournalUseCase compatibilityJournalUseCase;
++
++    /** Production construction requires the durable Kafka completeness use case. */
++    @Autowired
++    public KafkaTransactionListener(KafkaJournalEventUseCase kafkaJournalEventUseCase) {
++        this.kafkaJournalEventUseCase = kafkaJournalEventUseCase;
++        this.compatibilityJournalUseCase = null;
++    }
++
++    /**
++     * Source-compatible direct construction for older callers.
++     *
++     * <p>This path has no broker operation identity, so an unmatched event fails closed instead of
++     * pretending that it was durably quarantined.</p>
++     */
++    public KafkaTransactionListener(JournalUseCase journalUseCase) {
++        this.kafkaJournalEventUseCase = null;
++        this.compatibilityJournalUseCase = java.util.Objects.requireNonNull(journalUseCase);
++    }
+ 
+     @KafkaListener(topics = "transaction-events", groupId = "journal-ledger-group")
+-    public void listenTransactionEvent(Map<String, Object> event) {
+-        log.info("Received transaction event: {}", event);
++    public void listenTransactionEvent(
++            @Payload Map<String, Object> event,
++            @Header(KafkaHeaders.RECEIVED_TOPIC) String topic,
++            @Header(KafkaHeaders.RECEIVED_PARTITION) int partition,
++            @Header(KafkaHeaders.OFFSET) long offset) {
++        log.info("Received transaction event: topic={}, partition={}, offset={}", topic, partition, offset);
+ 
+         try {
+-            // 이벤트에서 회계일자 추출 (없으면 오늘 날짜)
+-            LocalDate accountingDate = LocalDate.now();
+-            if (event.containsKey("accountingDate")) {
+-                accountingDate = LocalDate.parse(event.get("accountingDate").toString());
++            LocalDate accountingDate = accountingDate(event);
++            Map<String, Object> trustedEvent = trustedEvent(event);
++            var result = kafkaJournalEventUseCase.process(
++                    new KafkaJournalEventUseCase.BrokerRecord(topic, partition, offset),
++                    trustedEvent,
++                    accountingDate);
++            switch (result.disposition()) {
++                case JOURNAL_CREATED -> log.info(
++                        "Generated journal {} for Kafka record {}-{}@{}",
++                        result.journalEntryId(), topic, partition, offset);
++                case QUARANTINED -> log.warn(
++                        "Quarantined unmatched journal event {} for Kafka record {}-{}@{}",
++                        result.quarantineId(), topic, partition, offset);
++                case ALREADY_QUARANTINED -> log.info(
++                        "Kafka record {}-{}@{} already has quarantine {}",
++                        topic, partition, offset, result.quarantineId());
+             }
+-
+-            // 전표 자동 생성 시도
+-            Map<String, Object> trustedEvent = new java.util.HashMap<>(event);
+-            // Kafka has no Gateway headers; bind the entry to this listener's service principal.
+-            trustedEvent.put("createdBy", KAFKA_MAKER);
+-            trustedEvent.put("auditUser", KAFKA_MAKER);
+-            journalUseCase.createJournalEntryFromEvent(trustedEvent, accountingDate)
+-                    .ifPresentOrElse(
+-                            entry -> log.info("Successfully generated journal entry: No={}, ID={}", entry.getSlipNo(), entry.getId()),
+-                            () -> log.warn("No matching journal rule found for event: {}", event)
+-                    );
+-
+-        } catch (Exception e) {
+-            log.error("Failed to process transaction event: {}", event, e);
+-            // T29 fixed: Handle Kafka listener failures with a DLQ strategy. 
+-            // In a real Spring Kafka setup, this is often handled by DeadLetterPublishingRecoverer or a custom DLQ topic.
+-            // Here, we ensure the error is logged observability and potentially throw a specific exception to trigger 
+-            // Spring Kafka's built-in retry/DLQ mechanism instead of swallowing the exception.
++        } catch (RuntimeException e) {
++            log.error("Failed to process transaction event at {}-{}@{}", topic, partition, offset, e);
+             throw new RuntimeException("Kafka message processing failed, triggering retry/DLQ fallback", e);
+         }
+     }
++
++    /** Legacy direct-call contract retained for audited-source regression and source compatibility. */
++    public void listenTransactionEvent(Map<String, Object> event) {
++        if (compatibilityJournalUseCase == null) {
++            throw new IllegalStateException("Direct Kafka event calls require the compatibility constructor");
++        }
++        try {
++            var generated = compatibilityJournalUseCase.createJournalEntryFromEvent(
++                    trustedEvent(event), accountingDate(event));
++            if (generated.isEmpty()) {
++                throw new IllegalStateException(
++                        "Unmatched Kafka event cannot be acknowledged without broker coordinates");
++            }
++        } catch (RuntimeException exception) {
++            throw new RuntimeException("Kafka message processing failed, triggering retry/DLQ fallback", exception);
++        }
++    }
++
++    private LocalDate accountingDate(Map<String, Object> event) {
++        Object supplied = event.get("accountingDate");
++        return supplied == null ? LocalDate.now() : LocalDate.parse(supplied.toString());
++    }
++
++    private Map<String, Object> trustedEvent(Map<String, Object> event) {
++        Map<String, Object> trustedEvent = new java.util.HashMap<>(event);
++        // Kafka has no Gateway headers; payload identity never outranks the listener service principal.
++        trustedEvent.put("createdBy", KAFKA_MAKER);
++        trustedEvent.put("auditUser", KAFKA_MAKER);
++        return trustedEvent;
++    }
+ }
+diff --git a/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/journal/JournalCommandAuthorization.java b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/journal/JournalCommandAuthorization.java
+index 4ced71334769908ff05263176ab3e11802802222..d1659dd2b84bd1e573245b7a8ad8690dc6396384 100644
+--- a/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/journal/JournalCommandAuthorization.java
++++ b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/journal/JournalCommandAuthorization.java
+@@ -19,6 +19,8 @@ final class JournalCommandAuthorization {
+             "ROLE_JOURNAL_APPROVER", "ROLE_ACCOUNTING_ADMIN", "ROLE_ADMIN");
+     private static final Set<String> POSTER_ROLES = Set.of(
+             "ROLE_JOURNAL_POSTER", "ROLE_ACCOUNTING_ADMIN", "ROLE_ADMIN");
++    private static final Set<String> COMPLETENESS_ROLES = Set.of(
++            "ROLE_ACCOUNTING_ADMIN", "ROLE_ADMIN");
+ 
+     private JournalCommandAuthorization() {
+     }
+@@ -35,6 +37,11 @@ static String requirePoster(String actor, String roles) {
+         return require(actor, roles, POSTER_ROLES, "A journal posting role is required.");
+     }
+ 
++    static String requireCompletenessOperator(String actor, String roles) {
++        return require(actor, roles, COMPLETENESS_ROLES,
++                "An accounting administrator role is required for event completeness controls.");
++    }
++
+     private static String require(String actor, String roles, Set<String> allowed, String message) {
+         final String canonicalActor;
+         try {
+diff --git a/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/journal/JournalEventQuarantineController.java b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/journal/JournalEventQuarantineController.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b731fb4e59300df3d3a2715ef0cd33f76e62522
+--- /dev/null
++++ b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/journal/JournalEventQuarantineController.java
+@@ -0,0 +1,112 @@
++package com.ho.account.journalledger.adapter.in.web.journal;
++
++import com.ho.account.journalledger.application.port.in.KafkaJournalEventUseCase;
++import com.ho.account.journalledger.application.service.journal.JournalEventQuarantineNotFoundException;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import java.time.Instant;
++import java.util.List;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.ExceptionHandler;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.PostMapping;
++import org.springframework.web.bind.annotation.RequestHeader;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RequestParam;
++import org.springframework.web.bind.annotation.RestController;
++import org.springframework.web.server.ResponseStatusException;
++
++/** Admin-only inbound adapter for completeness visibility and controlled event replay. */
++@RestController
++@RequestMapping("/api/journals/event-quarantine")
++public class JournalEventQuarantineController {
++
++    private final KafkaJournalEventUseCase useCase;
++
++    public JournalEventQuarantineController(KafkaJournalEventUseCase useCase) {
++        this.useCase = useCase;
++    }
++
++    @GetMapping("/summary")
++    public SummaryView summary(
++            @RequestHeader(name = JournalCommandAuthorization.AUTH_USER_HEADER, required = false) String actor,
++            @RequestHeader(name = JournalCommandAuthorization.AUTH_ROLES_HEADER, required = false) String roles) {
++        JournalCommandAuthorization.requireCompletenessOperator(actor, roles);
++        var summary = useCase.completenessSummary();
++        return new SummaryView(
++                summary.quarantinedCount(),
++                summary.replayedCount(),
++                summary.oldestUnresolvedAt().orElse(null));
++    }
++
++    @GetMapping
++    public List<EventView> find(
++            @RequestHeader(name = JournalCommandAuthorization.AUTH_USER_HEADER, required = false) String actor,
++            @RequestHeader(name = JournalCommandAuthorization.AUTH_ROLES_HEADER, required = false) String roles,
++            @RequestParam(defaultValue = "QUARANTINED") JournalEventQuarantineStatus status,
++            @RequestParam(defaultValue = "50") int limit) {
++        JournalCommandAuthorization.requireCompletenessOperator(actor, roles);
++        if (limit < 1 || limit > 100) {
++            throw new ResponseStatusException(
++                    HttpStatus.BAD_REQUEST, "Quarantine query limit must be between 1 and 100");
++        }
++        return useCase.find(status, limit).stream().map(EventView::from).toList();
++    }
++
++    @PostMapping("/{id}/replay")
++    public ResponseEntity<ReplayView> replay(
++            @PathVariable Long id,
++            @RequestHeader(name = JournalCommandAuthorization.AUTH_USER_HEADER, required = false) String actor,
++            @RequestHeader(name = JournalCommandAuthorization.AUTH_ROLES_HEADER, required = false) String roles) {
++        String operator = JournalCommandAuthorization.requireCompletenessOperator(actor, roles);
++        var result = useCase.replay(id, operator);
++        ReplayView body = new ReplayView(
++                result.replayed(),
++                result.newlyCreated(),
++                result.journalEntry() == null ? null : result.journalEntry().getId(),
++                EventView.from(result.quarantine()));
++        return ResponseEntity.status(result.replayed() ? HttpStatus.OK : HttpStatus.CONFLICT).body(body);
++    }
++
++    @ExceptionHandler(JournalEventQuarantineNotFoundException.class)
++    ResponseEntity<Void> quarantineNotFound(JournalEventQuarantineNotFoundException exception) {
++        return ResponseEntity.notFound().build();
++    }
++
++    public record SummaryView(long quarantinedCount, long replayedCount, Instant oldestUnresolvedAt) {
++    }
++
++    public record ReplayView(boolean replayed, boolean newlyCreated, Long journalEntryId, EventView quarantine) {
++    }
++
++    /** Payload JSON is intentionally excluded from operational list responses. */
++    public record EventView(
++            Long id,
++            String sourceTopic,
++            int sourcePartition,
++            long sourceOffset,
++            JournalEventQuarantineStatus status,
++            String reasonCode,
++            Long journalEntryId,
++            Instant firstSeenAt,
++            Instant lastReplayAt,
++            String lastReplayActor,
++            int replayAttempts) {
++        static EventView from(JournalEventQuarantine event) {
++            return new EventView(
++                    event.getId(),
++                    event.getSourceTopic(),
++                    event.getSourcePartition(),
++                    event.getSourceOffset(),
++                    event.getStatus(),
++                    event.getReasonCode(),
++                    event.getJournalEntryId(),
++                    event.getFirstSeenAt(),
++                    event.getLastReplayAt(),
++                    event.getLastReplayActor(),
++                    event.getReplayAttempts());
++        }
++    }
++}
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerApiLocalProfileTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerApiLocalProfileTest.java
+index cff01c8e28181af54d015b6d1c56d48068c4e77c..b61a20b94c73f711ec8934ae58049ba35a99b0f1 100644
+--- a/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerApiLocalProfileTest.java
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerApiLocalProfileTest.java
+@@ -102,6 +102,7 @@ void localProfileStartsWithH2AndCorePersistenceManaged() {
+                 .extracting(type -> type.getJavaType().getName())
+                 .contains(
+                         "com.ho.account.journalledger.domain.journal.domain.JournalEntry",
++                        "com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine",
+                         "com.ho.account.journalledger.domain.ledger.domain.GlBalance",
+                         "com.ho.account.journalledger.domain.unsettled.UnsettledItem"
+                 );
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerPostgresqlSchemaContextTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerPostgresqlSchemaContextTest.java
+index f18d8b8e407176efb1daf5be5c08f1850c90f1fd..ad828b8aa2cadb14004d04a9843482c6eac7caf4 100644
+--- a/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerPostgresqlSchemaContextTest.java
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/JournalLedgerPostgresqlSchemaContextTest.java
+@@ -50,8 +50,9 @@ void cleanBaselineMigratesValidatesAndSupportsCoreRepositories() {
+         assertThat(jdbcTemplate.queryForObject("""
+                 SELECT COUNT(*)
+                 FROM flyway_schema_history
+-                WHERE version IN ('1', '10', '11', '12', '13', '14', '15') AND success = TRUE
+-                """, Integer.class)).isEqualTo(7);
++                WHERE version IN ('1', '10', '11', '12', '13', '14', '15', '16', '17', '18')
++                  AND success = TRUE
++                """, Integer.class)).isEqualTo(10);
+         assertThat(jdbcTemplate.queryForObject("SELECT COUNT(*) FROM ledger_balance_locks", Integer.class))
+                 .isEqualTo(256);
+         assertThat(jdbcTemplate.queryForObject(
+@@ -65,8 +66,9 @@ AND table_name IN (
+                     'journal_entries', 'journal_details', 'journal_rules',
+                     'journal_rule_conditions', 'journal_rule_details',
+                     'gl_entries', 'sl_entries', 'gl_balances', 'sl_balances', 'unsettled_items',
+-                    'unsettled_item_settlement_references')
+-                """, Integer.class)).isEqualTo(11);
++                    'unsettled_item_settlement_references', 'journal_reversal_operations',
++                    'journal_event_quarantine')
++                """, Integer.class)).isEqualTo(13);
+         assertThat(journalEntryRepository.count()).isZero();
+         assertThat(glBalanceRepository.count()).isZero();
+     }
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/AuditedUnmatchedKafkaEventCompletenessRegressionTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/AuditedUnmatchedKafkaEventCompletenessRegressionTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1ae3e7657070296bb6759b917ece75b188e2a788
+--- /dev/null
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/AuditedUnmatchedKafkaEventCompletenessRegressionTest.java
+@@ -0,0 +1,32 @@
++package com.ho.account.journalledger.adapter.in.kafka;
++
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.when;
++
++import com.ho.account.journalledger.application.port.in.JournalUseCase;
++import java.util.Map;
++import java.util.Optional;
++import org.junit.jupiter.api.Test;
++import org.mockito.Mockito;
++
++/**
++ * Byte-copyable regression using only APIs present at audited source a97d10ab.
++ * The audited listener returns normally; the fixed compatibility path fails closed.
++ */
++class AuditedUnmatchedKafkaEventCompletenessRegressionTest {
++
++    @Test
++    void unmatchedEventCannotReturnSuccessfullyWithoutDurableBrokerIdentity() {
++        JournalUseCase journalUseCase = Mockito.mock(JournalUseCase.class);
++        when(journalUseCase.createJournalEntryFromEvent(any(), any())).thenReturn(Optional.empty());
++        KafkaTransactionListener listener = new KafkaTransactionListener(journalUseCase);
++
++        assertThatThrownBy(() -> listener.listenTransactionEvent(Map.of(
++                        "ruleCode", "MISSING_GL18_RULE",
++                        "accountingDate", "2026-09-28",
++                        "amount", "100.00")))
++                .isInstanceOf(RuntimeException.class)
++                .hasMessageContaining("retry/DLQ");
++    }
++}
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/JournalKafkaRecoveryConfigurationTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/JournalKafkaRecoveryConfigurationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..757c4c9ac7e080032c0e2674cd199768dc26bfc5
+--- /dev/null
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/JournalKafkaRecoveryConfigurationTest.java
+@@ -0,0 +1,81 @@
++package com.ho.account.journalledger.adapter.in.kafka;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.mock;
++import static org.mockito.Mockito.times;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++import java.util.Map;
++import java.util.concurrent.CompletableFuture;
++import org.apache.kafka.clients.consumer.ConsumerRecord;
++import org.apache.kafka.clients.consumer.Consumer;
++import org.apache.kafka.clients.producer.ProducerRecord;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++import org.springframework.kafka.core.KafkaOperations;
++import org.springframework.kafka.listener.DeadLetterPublishingRecoverer;
++import org.springframework.kafka.listener.MessageListenerContainer;
++import org.springframework.kafka.support.SendResult;
++
++class JournalKafkaRecoveryConfigurationTest {
++
++    @SuppressWarnings({"unchecked", "rawtypes"})
++    @Test
++    void exhaustedRecordPublishesToSamePartitionDltWithOriginalValue() {
++        KafkaOperations<Object, Object> operations = mock(KafkaOperations.class);
++        when(operations.send(any(ProducerRecord.class)))
++                .thenReturn(CompletableFuture.completedFuture(mock(SendResult.class)));
++        var configuration = new JournalKafkaRecoveryConfiguration();
++        var recoverer = configuration.journalDeadLetterPublishingRecoverer(operations, ".DLT");
++        ConsumerRecord<String, Map<String, Object>> failed = new ConsumerRecord<>(
++                "transaction-events", 4, 769L, "key-769", Map.of("amount", "100.00"));
++
++        recoverer.accept(failed, null, new IllegalStateException("processing failed"));
++
++        ArgumentCaptor<ProducerRecord> published = ArgumentCaptor.forClass(ProducerRecord.class);
++        verify(operations).send(published.capture());
++        assertThat(published.getValue().topic()).isEqualTo("transaction-events.DLT");
++        assertThat(published.getValue().partition()).isEqualTo(4);
++        assertThat(published.getValue().key()).isEqualTo("key-769");
++        assertThat(published.getValue().value()).isEqualTo(Map.of("amount", "100.00"));
++    }
++
++    @SuppressWarnings({"unchecked", "rawtypes"})
++    @Test
++    void errorHandlerRetriesTwiceThenInvokesRecovererOnThirdFailure() {
++        DeadLetterPublishingRecoverer recoverer = mock(DeadLetterPublishingRecoverer.class);
++        var handler = new JournalKafkaRecoveryConfiguration()
++                .journalKafkaErrorHandler(recoverer, 0L, 2L);
++        ConsumerRecord<String, String> failed = new ConsumerRecord<>(
++                "transaction-events", 0, 769L, "key", "{}");
++        Consumer consumer = mock(Consumer.class);
++        MessageListenerContainer container = mock(MessageListenerContainer.class);
++        IllegalStateException failure = new IllegalStateException("processing failed");
++
++        assertThat(handler.handleOne(failure, failed, consumer, container)).isFalse();
++        assertThat(handler.handleOne(failure, failed, consumer, container)).isFalse();
++        assertThat(handler.handleOne(failure, failed, consumer, container)).isTrue();
++
++        verify(recoverer, times(1)).accept(failed, consumer, failure);
++    }
++
++    @SuppressWarnings({"unchecked", "rawtypes"})
++    @Test
++    void dltPublishFailureRemainsAnErrorInsteadOfAcknowledgingTheRecord() {
++        KafkaOperations<Object, Object> operations = mock(KafkaOperations.class);
++        when(operations.send(any(ProducerRecord.class)))
++                .thenReturn(CompletableFuture.failedFuture(new IllegalStateException("broker unavailable")));
++        var recoverer = new JournalKafkaRecoveryConfiguration()
++                .journalDeadLetterPublishingRecoverer(operations, ".DLT");
++        ConsumerRecord<String, String> failed = new ConsumerRecord<>(
++                "transaction-events", 1, 770L, "key", "{}");
++
++                org.assertj.core.api.Assertions.assertThatThrownBy(() ->
++                        recoverer.accept(failed, null, new IllegalStateException("processing failed")))
++                .isInstanceOf(RuntimeException.class)
++                .hasMessageContaining("Dead-letter publication")
++                .hasRootCauseMessage("broker unavailable");
++    }
++}
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaJournalEventQuarantineIntegrationTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaJournalEventQuarantineIntegrationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..46212d1c6a0d4e6a6432f5abeb3553d3e6287625
+--- /dev/null
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaJournalEventQuarantineIntegrationTest.java
+@@ -0,0 +1,132 @@
++package com.ho.account.journalledger.adapter.in.kafka;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import com.ho.account.journalledger.JournalLedgerApplication;
++import com.ho.account.journalledger.application.port.in.KafkaJournalEventUseCase;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import com.ho.account.journalledger.domain.journal.domain.JournalRule;
++import com.ho.account.journalledger.domain.journal.domain.JournalRuleDetail;
++import com.ho.account.journalledger.domain.journal.domain.JournalSide;
++import com.ho.account.journalledger.domain.journal.repository.JournalEntryRepository;
++import com.ho.account.journalledger.domain.journal.repository.JournalEventQuarantineRepository;
++import com.ho.account.journalledger.domain.journal.repository.JournalRuleRepository;
++import java.time.LocalDate;
++import java.util.Map;
++import java.util.UUID;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.Executors;
++import java.util.concurrent.TimeUnit;
++import jakarta.persistence.EntityManagerFactory;
++import org.hibernate.SessionFactory;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.test.context.ActiveProfiles;
++
++@SpringBootTest(
++        classes = JournalLedgerApplication.class,
++        properties = "spring.jpa.properties.hibernate.generate_statistics=true")
++@ActiveProfiles("local")
++class KafkaJournalEventQuarantineIntegrationTest {
++
++    @Autowired KafkaJournalEventUseCase useCase;
++    @Autowired JournalEventQuarantineRepository quarantineRepository;
++    @Autowired JournalRuleRepository ruleRepository;
++    @Autowired JournalEntryRepository journalRepository;
++    @Autowired EntityManagerFactory entityManagerFactory;
++
++    @Test
++    void unmatchedEventIsDurableAndConcurrentReplayAfterRuleRepairCreatesOneJournal() throws Exception {
++        String suffix = UUID.randomUUID().toString().substring(0, 8);
++        String ruleCode = "GL18_" + suffix;
++        String sourceId = "EVENT_" + suffix;
++        long offset = Math.abs(UUID.randomUUID().getMostSignificantBits());
++        LocalDate accountingDate = LocalDate.of(2026, 9, 28);
++        Map<String, Object> event = Map.of(
++                "ruleCode", ruleCode,
++                "amount", "100.00",
++                "lineageSourceType", "KAFKA_GL18",
++                "lineageSourceId", sourceId,
++                "createdBy", "service:journal-kafka-maker",
++                "auditUser", "service:journal-kafka-maker");
++
++        var processed = useCase.process(
++                new KafkaJournalEventUseCase.BrokerRecord("transaction-events", 2, offset),
++                event,
++                accountingDate);
++
++        assertThat(processed.disposition())
++                .isEqualTo(KafkaJournalEventUseCase.ProcessingResult.Disposition.QUARANTINED);
++        Long quarantineId = processed.quarantineId();
++        assertThat(quarantineId).isNotNull();
++        assertThat(quarantineRepository.findById(quarantineId)).get()
++                .extracting(quarantine -> quarantine.getStatus())
++                .isEqualTo(JournalEventQuarantineStatus.QUARANTINED);
++        var statistics = entityManagerFactory.unwrap(SessionFactory.class).getStatistics();
++        statistics.clear();
++        var pendingSummary = useCase.completenessSummary();
++        assertThat(pendingSummary.quarantinedCount()).isPositive();
++        assertThat(pendingSummary.oldestUnresolvedAt()).isPresent();
++        assertThat(statistics.getQueryExecutionCount()).isOne();
++
++        ruleRepository.saveAndFlush(rule(ruleCode, accountingDate));
++
++        CountDownLatch start = new CountDownLatch(1);
++        var executor = Executors.newFixedThreadPool(2);
++        try {
++            var first = executor.submit(() -> {
++                start.await(10, TimeUnit.SECONDS);
++                return useCase.replay(quarantineId, "accounting-admin");
++            });
++            var second = executor.submit(() -> {
++                start.await(10, TimeUnit.SECONDS);
++                return useCase.replay(quarantineId, "accounting-admin");
++            });
++            start.countDown();
++
++            var firstResult = first.get(20, TimeUnit.SECONDS);
++            var secondResult = second.get(20, TimeUnit.SECONDS);
++            assertThat(firstResult.journalEntry().getId())
++                    .isEqualTo(secondResult.journalEntry().getId());
++            assertThat(java.util.List.of(firstResult.newlyCreated(), secondResult.newlyCreated()))
++                    .containsExactlyInAnyOrder(true, false);
++        } finally {
++            executor.shutdownNow();
++        }
++
++        var resolved = quarantineRepository.findById(quarantineId).orElseThrow();
++        assertThat(resolved.getStatus()).isEqualTo(JournalEventQuarantineStatus.REPLAYED);
++        assertThat(resolved.getJournalEntryId()).isNotNull();
++        assertThat(resolved.getReplayAttempts()).isOne();
++        assertThat(journalRepository.findByLineageSourceTypeAndLineageSourceId("KAFKA_GL18", sourceId))
++                .singleElement()
++                .extracting(entry -> entry.getId())
++                .isEqualTo(resolved.getJournalEntryId());
++        statistics.clear();
++        var replayedSummary = useCase.completenessSummary();
++        assertThat(replayedSummary.replayedCount()).isPositive();
++        assertThat(statistics.getQueryExecutionCount()).isOne();
++    }
++
++    private JournalRule rule(String ruleCode, LocalDate validFrom) {
++        JournalRule rule = new JournalRule();
++        rule.setRuleCode(ruleCode);
++        rule.setRuleName("GL18 repaired rule");
++        rule.setValidFrom(validFrom);
++        rule.setActive(true);
++        rule.setPriority(1);
++        rule.setCreatedBy("accounting-admin");
++        rule.addRuleDetail(detail(JournalSide.DEBIT, "11000"));
++        rule.addRuleDetail(detail(JournalSide.CREDIT, "21000"));
++        return rule;
++    }
++
++    private JournalRuleDetail detail(JournalSide side, String accountCode) {
++        JournalRuleDetail detail = new JournalRuleDetail();
++        detail.setSide(side);
++        detail.setAccountSubjectCodeExpression(accountCode);
++        detail.setAmountExpression("${amount}");
++        return detail;
++    }
++}
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListenerCompletenessTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListenerCompletenessTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..bf7bd5a484b797d69e9a06563c34e0ed3d8cac67
+--- /dev/null
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListenerCompletenessTest.java
+@@ -0,0 +1,62 @@
++package com.ho.account.journalledger.adapter.in.kafka;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++import com.ho.account.journalledger.application.port.in.KafkaJournalEventUseCase;
++import java.time.LocalDate;
++import java.util.Map;
++import org.junit.jupiter.api.Test;
++import org.mockito.ArgumentCaptor;
++import org.mockito.Mockito;
++
++class KafkaTransactionListenerCompletenessTest {
++
++    @Test
++    @SuppressWarnings("unchecked")
++    void productionListenerAcknowledgesNoMatchOnlyAfterUseCaseReturnsDurableQuarantine() {
++        KafkaJournalEventUseCase useCase = Mockito.mock(KafkaJournalEventUseCase.class);
++        when(useCase.process(any(), any(), any())).thenReturn(
++                new KafkaJournalEventUseCase.ProcessingResult(
++                        KafkaJournalEventUseCase.ProcessingResult.Disposition.QUARANTINED,
++                        null,
++                        18L));
++        KafkaTransactionListener listener = new KafkaTransactionListener(useCase);
++
++        listener.listenTransactionEvent(
++                Map.of("ruleCode", "NO_RULE", "accountingDate", "2026-09-28"),
++                "transaction-events",
++                3,
++                769L);
++
++        ArgumentCaptor<KafkaJournalEventUseCase.BrokerRecord> record =
++                ArgumentCaptor.forClass(KafkaJournalEventUseCase.BrokerRecord.class);
++        ArgumentCaptor<Map<String, Object>> event = ArgumentCaptor.forClass(Map.class);
++        verify(useCase).process(record.capture(), event.capture(), any(LocalDate.class));
++        assertThat(record.getValue()).isEqualTo(
++                new KafkaJournalEventUseCase.BrokerRecord("transaction-events", 3, 769L));
++        assertThat(event.getValue())
++                .containsEntry("createdBy", "service:journal-kafka-maker")
++                .containsEntry("auditUser", "service:journal-kafka-maker");
++    }
++
++    @Test
++    void productionListenerPropagatesProcessingFailureToConfiguredErrorHandler() {
++        KafkaJournalEventUseCase useCase = Mockito.mock(KafkaJournalEventUseCase.class);
++        when(useCase.process(any(), any(), any()))
++                .thenThrow(new IllegalStateException("database unavailable"));
++        KafkaTransactionListener listener = new KafkaTransactionListener(useCase);
++
++        assertThatThrownBy(() -> listener.listenTransactionEvent(
++                        Map.of("accountingDate", "2026-09-28"),
++                        "transaction-events",
++                        0,
++                        770L))
++                .isInstanceOf(RuntimeException.class)
++                .hasMessageContaining("retry/DLQ")
++                .hasRootCauseMessage("database unavailable");
++    }
++}
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListenerPrecisionTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListenerPrecisionTest.java
+index 1e11183997ebb7f5a62296423270a7f5f29824d4..a6d3f4b401979152b8bf27f9f80e7105ed512c53 100644
+--- a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListenerPrecisionTest.java
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/kafka/KafkaTransactionListenerPrecisionTest.java
+@@ -30,6 +30,7 @@
+ import org.springframework.boot.test.context.SpringBootTest;
+ import org.springframework.context.ApplicationContext;
+ import org.springframework.kafka.config.ConcurrentKafkaListenerContainerFactory;
++import org.springframework.kafka.listener.DefaultErrorHandler;
+ import org.springframework.kafka.support.converter.RecordMessageConverter;
+ import org.springframework.messaging.Message;
+ import org.springframework.test.context.ActiveProfiles;
+@@ -48,6 +49,9 @@ class KafkaTransactionListenerPrecisionTest {
+     @Qualifier("kafkaListenerContainerFactory")
+     private ConcurrentKafkaListenerContainerFactory<?, ?> kafkaListenerContainerFactory;
+ 
++    @Autowired
++    private DefaultErrorHandler journalKafkaErrorHandler;
++
+     @Autowired
+     private ApplicationContext applicationContext;
+ 
+@@ -85,6 +89,9 @@ void wiresUniqueProductionConverterIntoDefaultListenerFactory() {
+         Object factoryConverter = new DirectFieldAccessor(kafkaListenerContainerFactory)
+                 .getPropertyValue("recordMessageConverter");
+         assertThat(factoryConverter).isSameAs(recordMessageConverter);
++        Object factoryErrorHandler = new DirectFieldAccessor(kafkaListenerContainerFactory)
++                .getPropertyValue("commonErrorHandler");
++        assertThat(factoryErrorHandler).isSameAs(journalKafkaErrorHandler);
+     }
+ 
+     @Test
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/web/journal/JournalEventQuarantineControllerTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/web/journal/JournalEventQuarantineControllerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..026521a0700bc426a0dabdf51a2c3ea5be2818a7
+--- /dev/null
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/web/journal/JournalEventQuarantineControllerTest.java
+@@ -0,0 +1,150 @@
++package com.ho.account.journalledger.adapter.in.web.journal;
++
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.fasterxml.jackson.databind.SerializationFeature;
++import com.fasterxml.jackson.datatype.jsr310.JavaTimeModule;
++import com.ho.account.journalledger.application.port.in.KafkaJournalEventUseCase;
++import com.ho.account.journalledger.application.service.journal.JournalEventQuarantineNotFoundException;
++import com.ho.account.journalledger.domain.journal.domain.JournalEntry;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.util.List;
++import java.util.Optional;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.mockito.Mockito;
++import org.springframework.http.converter.json.MappingJackson2HttpMessageConverter;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.setup.MockMvcBuilders;
++
++class JournalEventQuarantineControllerTest {
++
++    private KafkaJournalEventUseCase useCase;
++    private MockMvc mockMvc;
++
++    @BeforeEach
++    void setUp() {
++        useCase = Mockito.mock(KafkaJournalEventUseCase.class);
++        ObjectMapper productionTimeMapper = new ObjectMapper()
++                .registerModule(new JavaTimeModule())
++                .disable(SerializationFeature.WRITE_DATES_AS_TIMESTAMPS);
++        mockMvc = MockMvcBuilders.standaloneSetup(new JournalEventQuarantineController(useCase))
++                .setMessageConverters(new MappingJackson2HttpMessageConverter(productionTimeMapper))
++                .build();
++    }
++
++    @Test
++    void completenessSummaryRequiresTrustedAccountingAdmin() throws Exception {
++        mockMvc.perform(get("/api/journals/event-quarantine/summary"))
++                .andExpect(status().isUnauthorized());
++    }
++
++    @Test
++    void completenessSummaryExposesCountsAndAgeWithoutPayloadOrKafkaKey() throws Exception {
++        when(useCase.completenessSummary()).thenReturn(
++                new KafkaJournalEventUseCase.CompletenessSummary(
++                        3L, 7L, Optional.of(Instant.parse("2026-09-28T01:02:03Z"))));
++
++        mockMvc.perform(get("/api/journals/event-quarantine/summary")
++                        .header("X-Auth-User", "control.operator")
++                        .header("X-Auth-Roles", "ROLE_ACCOUNTING_ADMIN"))
++                .andExpect(status().isOk())
++                .andExpect(jsonPath("$.quarantinedCount").value(3))
++                .andExpect(jsonPath("$.replayedCount").value(7))
++                .andExpect(jsonPath("$.oldestUnresolvedAt").value("2026-09-28T01:02:03Z"))
++                .andExpect(jsonPath("$.payloadJson").doesNotExist())
++                .andExpect(jsonPath("$.sourceKey").doesNotExist());
++    }
++
++    @Test
++    void invalidListLimitReturns400WithoutCallingPersistenceUseCase() throws Exception {
++        mockMvc.perform(get("/api/journals/event-quarantine")
++                        .header("X-Auth-User", "control.operator")
++                        .header("X-Auth-Roles", "ROLE_ACCOUNTING_ADMIN")
++                        .param("limit", "101"))
++                .andExpect(status().isBadRequest());
++
++        verify(useCase, never()).find(any(), any(Integer.class));
++    }
++
++    @Test
++    void authorizedListReturnsMetadataWithoutStoredPayload() throws Exception {
++        JournalEventQuarantine quarantine = unmatched();
++        when(useCase.find(JournalEventQuarantineStatus.QUARANTINED, 1))
++                .thenReturn(List.of(quarantine));
++
++        mockMvc.perform(get("/api/journals/event-quarantine")
++                        .header("X-Auth-User", "control.operator")
++                        .header("X-Auth-Roles", "ROLE_ACCOUNTING_ADMIN")
++                        .param("limit", "1"))
++                .andExpect(status().isOk())
++                .andExpect(jsonPath("$[0].sourceTopic").value("transaction-events"))
++                .andExpect(jsonPath("$[0].sourcePartition").value(2))
++                .andExpect(jsonPath("$[0].sourceOffset").value(769))
++                .andExpect(jsonPath("$[0].payloadJson").doesNotExist());
++    }
++
++    @Test
++    void missingReplayTargetReturns404() throws Exception {
++        when(useCase.replay(404L, "control.operator"))
++                .thenThrow(new JournalEventQuarantineNotFoundException(404L));
++
++        mockMvc.perform(post("/api/journals/event-quarantine/404/replay")
++                        .header("X-Auth-User", "control.operator")
++                        .header("X-Auth-Roles", "ROLE_ACCOUNTING_ADMIN"))
++                .andExpect(status().isNotFound());
++    }
++
++    @Test
++    void replayPersistenceFailureIsNotCollapsedToNotFound() {
++        when(useCase.replay(18L, "control.operator"))
++                .thenThrow(new IllegalStateException("database unavailable"));
++
++        assertThatThrownBy(() -> mockMvc.perform(post("/api/journals/event-quarantine/18/replay")
++                        .header("X-Auth-User", "control.operator")
++                        .header("X-Auth-Roles", "ROLE_ACCOUNTING_ADMIN")))
++                .hasCauseInstanceOf(IllegalStateException.class)
++                .hasRootCauseMessage("database unavailable");
++    }
++
++    @Test
++    void successfulReplayReturnsLinkedJournalAndDisposition() throws Exception {
++        JournalEventQuarantine quarantine = unmatched();
++        quarantine.noteReplayAttempt("control.operator", Instant.parse("2026-09-28T02:00:00Z"));
++        quarantine.markReplayed(99L);
++        JournalEntry journal = new JournalEntry();
++        journal.setId(99L);
++        when(useCase.replay(18L, "control.operator")).thenReturn(
++                new KafkaJournalEventUseCase.ReplayResult(true, true, journal, quarantine));
++
++        mockMvc.perform(post("/api/journals/event-quarantine/18/replay")
++                        .header("X-Auth-User", "control.operator")
++                        .header("X-Auth-Roles", "ROLE_ACCOUNTING_ADMIN"))
++                .andExpect(status().isOk())
++                .andExpect(jsonPath("$.replayed").value(true))
++                .andExpect(jsonPath("$.newlyCreated").value(true))
++                .andExpect(jsonPath("$.journalEntryId").value(99));
++    }
++
++    private JournalEventQuarantine unmatched() {
++        return JournalEventQuarantine.unmatched(
++                "transaction-events",
++                2,
++                769L,
++                "{\"ruleCode\":\"NO_RULE\"}",
++                LocalDate.of(2026, 9, 28),
++                Instant.parse("2026-09-28T01:02:03Z"));
++    }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/in/KafkaJournalEventUseCase.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/in/KafkaJournalEventUseCase.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8baf650bbcf10f0395de2249aa8cb36081224141
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/in/KafkaJournalEventUseCase.java
+@@ -0,0 +1,43 @@
++package com.ho.account.journalledger.application.port.in;
++
++import com.ho.account.journalledger.domain.journal.domain.JournalEntry;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.util.List;
++import java.util.Map;
++import java.util.Optional;
++
++/** Inbound contract for Kafka processing, completeness visibility, and controlled replay. */
++public interface KafkaJournalEventUseCase {
++
++    ProcessingResult process(BrokerRecord record, Map<String, Object> event, LocalDate accountingDate);
++
++    ReplayResult replay(Long quarantineId, String actor);
++
++    CompletenessSummary completenessSummary();
++
++    List<JournalEventQuarantine> find(JournalEventQuarantineStatus status, int limit);
++
++    record BrokerRecord(String topic, int partition, long offset) {
++        public BrokerRecord {
++            if (topic == null || topic.isBlank()) throw new IllegalArgumentException("Kafka topic is required");
++            if (partition < 0 || offset < 0) {
++                throw new IllegalArgumentException("Kafka partition and offset must be non-negative");
++            }
++            topic = topic.trim();
++        }
++    }
++
++    record ProcessingResult(Disposition disposition, Long journalEntryId, Long quarantineId) {
++        public enum Disposition { JOURNAL_CREATED, QUARANTINED, ALREADY_QUARANTINED }
++    }
++
++    record ReplayResult(boolean replayed, boolean newlyCreated, JournalEntry journalEntry,
++                        JournalEventQuarantine quarantine) {
++    }
++
++    record CompletenessSummary(long quarantinedCount, long replayedCount, Optional<Instant> oldestUnresolvedAt) {
++    }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/out/JournalEventPayloadCodec.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/out/JournalEventPayloadCodec.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..73b93e588a6e2f2cf32b3dc028fd84408560e45e
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/out/JournalEventPayloadCodec.java
+@@ -0,0 +1,10 @@
++package com.ho.account.journalledger.application.port.out;
++
++import java.util.Map;
++
++/** Keeps JSON technology outside the event-processing application service. */
++public interface JournalEventPayloadCodec {
++    String encode(Map<String, Object> event);
++
++    Map<String, Object> decode(String payloadJson);
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/out/JournalEventQuarantinePort.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/out/JournalEventQuarantinePort.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1fa31e16e162995d034c83b64249ef8b9871cf7b
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/port/out/JournalEventQuarantinePort.java
+@@ -0,0 +1,25 @@
++package com.ho.account.journalledger.application.port.out;
++
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import java.util.List;
++import java.util.Optional;
++
++/** Persistence boundary for unmatched Kafka event completeness records. */
++public interface JournalEventQuarantinePort {
++    JournalEventQuarantine save(JournalEventQuarantine event);
++
++    Optional<JournalEventQuarantine> findByBrokerRecord(String topic, int partition, long offset);
++
++    Optional<JournalEventQuarantine> findByIdForUpdate(Long id);
++
++    List<JournalEventQuarantine> findOldestByStatus(JournalEventQuarantineStatus status, int limit);
++
++    CompletenessSnapshot summarizeCompleteness();
++
++    record CompletenessSnapshot(
++            long quarantinedCount,
++            long replayedCount,
++            Optional<java.time.Instant> oldestUnresolvedAt) {
++    }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/JournalEventQuarantineNotFoundException.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/JournalEventQuarantineNotFoundException.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..b05facecaf9e72bef2e628e75cf6dfe2bb7710de
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/JournalEventQuarantineNotFoundException.java
+@@ -0,0 +1,9 @@
++package com.ho.account.journalledger.application.service.journal;
++
++/** Typed application failure so only an absent quarantine is mapped to HTTP 404. */
++public class JournalEventQuarantineNotFoundException extends RuntimeException {
++
++    public JournalEventQuarantineNotFoundException(Long quarantineId) {
++        super("Journal event quarantine not found: " + quarantineId);
++    }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/KafkaJournalEventService.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/KafkaJournalEventService.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..586190827c3ba7d387df8998cf224e802a80dca3
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/application/service/journal/KafkaJournalEventService.java
+@@ -0,0 +1,117 @@
++package com.ho.account.journalledger.application.service.journal;
++
++import com.ho.account.journalledger.application.port.in.JournalUseCase;
++import com.ho.account.journalledger.application.port.in.KafkaJournalEventUseCase;
++import com.ho.account.journalledger.application.port.out.JournalEventPayloadCodec;
++import com.ho.account.journalledger.application.port.out.JournalEventQuarantinePort;
++import com.ho.account.journalledger.domain.journal.domain.JournalActor;
++import com.ho.account.journalledger.domain.journal.domain.JournalEntry;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.util.List;
++import java.util.Map;
++import org.springframework.stereotype.Service;
++import org.springframework.transaction.annotation.Transactional;
++
++/** Coordinates rule evaluation with durable no-match disposition and atomic replay. */
++@Service
++public class KafkaJournalEventService implements KafkaJournalEventUseCase {
++
++    private final JournalUseCase journalUseCase;
++    private final JournalEventQuarantinePort quarantinePort;
++    private final JournalEventPayloadCodec payloadCodec;
++
++    public KafkaJournalEventService(
++            JournalUseCase journalUseCase,
++            JournalEventQuarantinePort quarantinePort,
++            JournalEventPayloadCodec payloadCodec) {
++        this.journalUseCase = journalUseCase;
++        this.quarantinePort = quarantinePort;
++        this.payloadCodec = payloadCodec;
++    }
++
++    @Override
++    @Transactional
++    public ProcessingResult process(BrokerRecord record, Map<String, Object> event, LocalDate accountingDate) {
++        var existing = quarantinePort.findByBrokerRecord(record.topic(), record.partition(), record.offset());
++        if (existing.isPresent()) {
++            JournalEventQuarantine quarantine = existing.get();
++            return new ProcessingResult(
++                    ProcessingResult.Disposition.ALREADY_QUARANTINED,
++                    quarantine.getJournalEntryId(),
++                    quarantine.getId());
++        }
++
++        var journal = journalUseCase.createJournalEntryFromEvent(event, accountingDate);
++        if (journal.isPresent()) {
++            return new ProcessingResult(
++                    ProcessingResult.Disposition.JOURNAL_CREATED,
++                    journal.get().getId(),
++                    null);
++        }
++
++        JournalEventQuarantine quarantine = JournalEventQuarantine.unmatched(
++                record.topic(),
++                record.partition(),
++                record.offset(),
++                payloadCodec.encode(event),
++                accountingDate,
++                Instant.now());
++        quarantine = quarantinePort.save(quarantine);
++        return new ProcessingResult(
++                ProcessingResult.Disposition.QUARANTINED,
++                null,
++                quarantine.getId());
++    }
++
++    @Override
++    @Transactional
++    public ReplayResult replay(Long quarantineId, String actor) {
++        String canonicalActor = JournalActor.canonicalize(actor);
++        JournalEventQuarantine quarantine = quarantinePort.findByIdForUpdate(quarantineId)
++                .orElseThrow(() -> new JournalEventQuarantineNotFoundException(quarantineId));
++
++        if (quarantine.getStatus() == JournalEventQuarantineStatus.REPLAYED) {
++            JournalEntry existing = journalUseCase.getJournalEntryWithDetails(quarantine.getJournalEntryId())
++                    .orElseThrow(() -> new IllegalStateException(
++                            "Replayed quarantine points to a missing journal: " + quarantine.getJournalEntryId()));
++            return new ReplayResult(true, false, existing, quarantine);
++        }
++
++        quarantine.noteReplayAttempt(canonicalActor, Instant.now());
++        var generated = journalUseCase.createJournalEntryFromEvent(
++                payloadCodec.decode(quarantine.getPayloadJson()),
++                quarantine.getAccountingDate());
++        if (generated.isEmpty()) {
++            quarantinePort.save(quarantine);
++            return new ReplayResult(false, false, null, quarantine);
++        }
++
++        JournalEntry journal = generated.get();
++        quarantine.markReplayed(journal.getId());
++        quarantinePort.save(quarantine);
++        return new ReplayResult(true, true, journal, quarantine);
++    }
++
++    @Override
++    @Transactional(readOnly = true)
++    public CompletenessSummary completenessSummary() {
++        // One aggregate statement gives the three values one READ_COMMITTED statement snapshot.
++        var snapshot = quarantinePort.summarizeCompleteness();
++        return new CompletenessSummary(
++                snapshot.quarantinedCount(),
++                snapshot.replayedCount(),
++                snapshot.oldestUnresolvedAt());
++    }
++
++    @Override
++    @Transactional(readOnly = true)
++    public List<JournalEventQuarantine> find(JournalEventQuarantineStatus status, int limit) {
++        if (limit < 1 || limit > 100) {
++            throw new IllegalArgumentException("Quarantine query limit must be between 1 and 100");
++        }
++        return quarantinePort.findOldestByStatus(status, limit);
++    }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEventQuarantine.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEventQuarantine.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2bf2d380d0f55501ee4dbcf653159c24bafbdd47
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEventQuarantine.java
+@@ -0,0 +1,146 @@
++package com.ho.account.journalledger.domain.journal.domain;
++
++import jakarta.persistence.Column;
++import jakarta.persistence.Entity;
++import jakarta.persistence.EnumType;
++import jakarta.persistence.Enumerated;
++import jakarta.persistence.GeneratedValue;
++import jakarta.persistence.GenerationType;
++import jakarta.persistence.Id;
++import jakarta.persistence.Index;
++import jakarta.persistence.Table;
++import jakarta.persistence.UniqueConstraint;
++import jakarta.persistence.Version;
++import java.time.Instant;
++import java.time.LocalDate;
++
++/**
++ * Durable exception record for a valid Kafka economic event that has no applicable journal rule.
++ *
++ * <p>The broker coordinate is the operation identity. It deliberately does not reuse journal
++ * lineage because one source document may legitimately produce multiple journals.</p>
++ */
++@Entity
++@Table(
++        name = "journal_event_quarantine",
++        uniqueConstraints = @UniqueConstraint(
++                name = "uk_journal_event_quarantine_record",
++                columnNames = {"source_topic", "source_partition", "source_offset"}),
++        indexes = @Index(
++                name = "idx_journal_event_quarantine_completeness",
++                columnList = "status, first_seen_at"))
++public class JournalEventQuarantine {
++
++    @Id
++    @GeneratedValue(strategy = GenerationType.IDENTITY)
++    private Long id;
++
++    @Column(name = "source_topic", nullable = false, length = 249, updatable = false)
++    private String sourceTopic;
++
++    @Column(name = "source_partition", nullable = false, updatable = false)
++    private int sourcePartition;
++
++    @Column(name = "source_offset", nullable = false, updatable = false)
++    private long sourceOffset;
++
++    @Column(name = "payload_json", nullable = false, columnDefinition = "TEXT", updatable = false)
++    private String payloadJson;
++
++    @Column(name = "accounting_date", nullable = false, updatable = false)
++    private LocalDate accountingDate;
++
++    @Enumerated(EnumType.STRING)
++    @Column(nullable = false, length = 20)
++    private JournalEventQuarantineStatus status;
++
++    @Column(name = "reason_code", nullable = false, length = 50)
++    private String reasonCode;
++
++    @Column(name = "journal_entry_id")
++    private Long journalEntryId;
++
++    @Column(name = "first_seen_at", nullable = false, updatable = false)
++    private Instant firstSeenAt;
++
++    @Column(name = "last_replay_at")
++    private Instant lastReplayAt;
++
++    @Column(name = "last_replay_actor", length = 100)
++    private String lastReplayActor;
++
++    @Column(name = "replay_attempts", nullable = false)
++    private int replayAttempts;
++
++    @Version
++    @Column(nullable = false)
++    private long version;
++
++    protected JournalEventQuarantine() {
++    }
++
++    public static JournalEventQuarantine unmatched(
++            String sourceTopic,
++            int sourcePartition,
++            long sourceOffset,
++            String payloadJson,
++            LocalDate accountingDate,
++            Instant firstSeenAt) {
++        if (sourceTopic == null || sourceTopic.isBlank()) {
++            throw new IllegalArgumentException("Kafka source topic is required");
++        }
++        if (sourcePartition < 0 || sourceOffset < 0) {
++            throw new IllegalArgumentException("Kafka partition and offset must be non-negative");
++        }
++        if (payloadJson == null || payloadJson.isBlank()) {
++            throw new IllegalArgumentException("Quarantined event payload is required");
++        }
++        JournalEventQuarantine event = new JournalEventQuarantine();
++        event.sourceTopic = sourceTopic.trim();
++        event.sourcePartition = sourcePartition;
++        event.sourceOffset = sourceOffset;
++        event.payloadJson = payloadJson;
++        event.accountingDate = java.util.Objects.requireNonNull(accountingDate, "accountingDate");
++        event.status = JournalEventQuarantineStatus.QUARANTINED;
++        event.reasonCode = "NO_MATCHING_RULE";
++        event.firstSeenAt = java.util.Objects.requireNonNull(firstSeenAt, "firstSeenAt");
++        return event;
++    }
++
++    public void noteReplayAttempt(String actor, Instant attemptedAt) {
++        requireQuarantined();
++        replayAttempts++;
++        lastReplayActor = JournalActor.canonicalize(actor);
++        lastReplayAt = java.util.Objects.requireNonNull(attemptedAt, "attemptedAt");
++    }
++
++    public void markReplayed(Long journalEntryId) {
++        requireQuarantined();
++        if (journalEntryId == null || journalEntryId < 1) {
++            throw new IllegalArgumentException("A persisted journal ID is required to resolve quarantine");
++        }
++        this.journalEntryId = journalEntryId;
++        this.status = JournalEventQuarantineStatus.REPLAYED;
++    }
++
++    private void requireQuarantined() {
++        if (status != JournalEventQuarantineStatus.QUARANTINED) {
++            throw new IllegalStateException("Replayed event quarantine is immutable");
++        }
++    }
++
++    public Long getId() { return id; }
++    public String getSourceTopic() { return sourceTopic; }
++    public int getSourcePartition() { return sourcePartition; }
++    public long getSourceOffset() { return sourceOffset; }
++    public String getPayloadJson() { return payloadJson; }
++    public LocalDate getAccountingDate() { return accountingDate; }
++    public JournalEventQuarantineStatus getStatus() { return status; }
++    public String getReasonCode() { return reasonCode; }
++    public Long getJournalEntryId() { return journalEntryId; }
++    public Instant getFirstSeenAt() { return firstSeenAt; }
++    public Instant getLastReplayAt() { return lastReplayAt; }
++    public String getLastReplayActor() { return lastReplayActor; }
++    public int getReplayAttempts() { return replayAttempts; }
++    public long getVersion() { return version; }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEventQuarantineStatus.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEventQuarantineStatus.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..c4093d284c99dad1f79c672817c77bf1bc70b34d
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/domain/JournalEventQuarantineStatus.java
+@@ -0,0 +1,7 @@
++package com.ho.account.journalledger.domain.journal.domain;
++
++/** Durable completeness disposition for a Kafka economic event that matched no journal rule. */
++public enum JournalEventQuarantineStatus {
++    QUARANTINED,
++    REPLAYED
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/repository/JournalEventQuarantineRepository.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/repository/JournalEventQuarantineRepository.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..9c8a6382107958f46ea362f8441d499f4894fbd7
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/domain/journal/repository/JournalEventQuarantineRepository.java
+@@ -0,0 +1,42 @@
++package com.ho.account.journalledger.domain.journal.repository;
++
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import jakarta.persistence.LockModeType;
++import java.util.List;
++import java.util.Optional;
++import org.springframework.data.domain.Pageable;
++import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.data.jpa.repository.Lock;
++import org.springframework.data.jpa.repository.Query;
++import org.springframework.data.repository.query.Param;
++
++public interface JournalEventQuarantineRepository extends JpaRepository<JournalEventQuarantine, Long> {
++
++    Optional<JournalEventQuarantine> findBySourceTopicAndSourcePartitionAndSourceOffset(
++            String sourceTopic, int sourcePartition, long sourceOffset);
++
++    @Lock(LockModeType.PESSIMISTIC_WRITE)
++    @Query("SELECT event FROM JournalEventQuarantine event WHERE event.id = :id")
++    Optional<JournalEventQuarantine> findByIdForUpdate(@Param("id") Long id);
++
++    List<JournalEventQuarantine> findByStatusOrderByFirstSeenAtAsc(
++            JournalEventQuarantineStatus status, Pageable pageable);
++
++    /** One SQL statement prevents mixed completeness values across separate READ_COMMITTED snapshots. */
++    @Query(value = """
++            SELECT
++                SUM(CASE WHEN status = 'QUARANTINED' THEN 1 ELSE 0 END) AS quarantinedCount,
++                SUM(CASE WHEN status = 'REPLAYED' THEN 1 ELSE 0 END) AS replayedCount,
++                MIN(CASE WHEN status = 'QUARANTINED' THEN first_seen_at ELSE NULL END)
++                    AS oldestUnresolvedAt
++            FROM journal_event_quarantine
++            """, nativeQuery = true)
++    CompletenessProjection summarizeCompleteness();
++
++    interface CompletenessProjection {
++        Long getQuarantinedCount();
++        Long getReplayedCount();
++        java.time.OffsetDateTime getOldestUnresolvedAt();
++    }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/infrastructure/adapter/JacksonJournalEventPayloadCodec.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/infrastructure/adapter/JacksonJournalEventPayloadCodec.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f931b38154756ae7b070630587d7f9c2e4ecdde9
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/infrastructure/adapter/JacksonJournalEventPayloadCodec.java
+@@ -0,0 +1,37 @@
++package com.ho.account.journalledger.infrastructure.adapter;
++
++import com.fasterxml.jackson.core.JsonProcessingException;
++import com.fasterxml.jackson.core.type.TypeReference;
++import com.fasterxml.jackson.databind.ObjectMapper;
++import com.ho.account.journalledger.application.port.out.JournalEventPayloadCodec;
++import java.util.Map;
++import lombok.RequiredArgsConstructor;
++import org.springframework.stereotype.Component;
++
++/** JSON payload adapter used only at the durable quarantine boundary. */
++@Component
++@RequiredArgsConstructor
++public class JacksonJournalEventPayloadCodec implements JournalEventPayloadCodec {
++
++    private static final TypeReference<Map<String, Object>> EVENT_TYPE = new TypeReference<>() { };
++
++    private final ObjectMapper objectMapper;
++
++    @Override
++    public String encode(Map<String, Object> event) {
++        try {
++            return objectMapper.writeValueAsString(event);
++        } catch (JsonProcessingException exception) {
++            throw new IllegalArgumentException("Kafka journal event cannot be serialized for quarantine", exception);
++        }
++    }
++
++    @Override
++    public Map<String, Object> decode(String payloadJson) {
++        try {
++            return objectMapper.readValue(payloadJson, EVENT_TYPE);
++        } catch (JsonProcessingException exception) {
++            throw new IllegalStateException("Quarantined journal event payload cannot be decoded", exception);
++        }
++    }
++}
+diff --git a/journal-ledger/core/src/main/java/com/ho/account/journalledger/infrastructure/persistence/JournalEventQuarantinePersistenceAdapter.java b/journal-ledger/core/src/main/java/com/ho/account/journalledger/infrastructure/persistence/JournalEventQuarantinePersistenceAdapter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..a227ef4797fc526117444c29821930d3950a5e05
+--- /dev/null
++++ b/journal-ledger/core/src/main/java/com/ho/account/journalledger/infrastructure/persistence/JournalEventQuarantinePersistenceAdapter.java
+@@ -0,0 +1,50 @@
++package com.ho.account.journalledger.infrastructure.persistence;
++
++import com.ho.account.journalledger.application.port.out.JournalEventQuarantinePort;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantineStatus;
++import com.ho.account.journalledger.domain.journal.repository.JournalEventQuarantineRepository;
++import java.util.List;
++import java.util.Optional;
++import lombok.RequiredArgsConstructor;
++import org.springframework.data.domain.PageRequest;
++import org.springframework.stereotype.Component;
++
++/** JPA output adapter for the durable unmatched-event control table. */
++@Component
++@RequiredArgsConstructor
++public class JournalEventQuarantinePersistenceAdapter implements JournalEventQuarantinePort {
++
++    private final JournalEventQuarantineRepository repository;
++
++    @Override
++    public JournalEventQuarantine save(JournalEventQuarantine event) {
++        return repository.save(event);
++    }
++
++    @Override
++    public Optional<JournalEventQuarantine> findByBrokerRecord(String topic, int partition, long offset) {
++        return repository.findBySourceTopicAndSourcePartitionAndSourceOffset(topic, partition, offset);
++    }
++
++    @Override
++    public Optional<JournalEventQuarantine> findByIdForUpdate(Long id) {
++        return repository.findByIdForUpdate(id);
++    }
++
++    @Override
++    public List<JournalEventQuarantine> findOldestByStatus(
++            JournalEventQuarantineStatus status, int limit) {
++        return repository.findByStatusOrderByFirstSeenAtAsc(status, PageRequest.of(0, limit));
++    }
++
++    @Override
++    public CompletenessSnapshot summarizeCompleteness() {
++        var projection = repository.summarizeCompleteness();
++        return new CompletenessSnapshot(
++                projection.getQuarantinedCount() == null ? 0 : projection.getQuarantinedCount(),
++                projection.getReplayedCount() == null ? 0 : projection.getReplayedCount(),
++                Optional.ofNullable(projection.getOldestUnresolvedAt())
++                        .map(java.time.OffsetDateTime::toInstant));
++    }
++}
+diff --git a/journal-ledger/core/src/main/resources/db/migration/V18__journal_event_quarantine.sql b/journal-ledger/core/src/main/resources/db/migration/V18__journal_event_quarantine.sql
+new file mode 100644
+index 0000000000000000000000000000000000000000..0b9ba3ccb4fd8ce91e1cab51a35affd46930af3b
+--- /dev/null
++++ b/journal-ledger/core/src/main/resources/db/migration/V18__journal_event_quarantine.sql
+@@ -0,0 +1,36 @@
++-- GL18: unmatched Kafka economic events must remain visible and replayable.
++-- Broker topic/partition/offset is the narrow Kafka operation identity; journal lineage remains non-unique.
++CREATE TABLE journal_event_quarantine (
++    id BIGINT GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY,
++    source_topic VARCHAR(249) NOT NULL,
++    source_partition INTEGER NOT NULL,
++    source_offset BIGINT NOT NULL,
++    payload_json TEXT NOT NULL,
++    accounting_date DATE NOT NULL,
++    status VARCHAR(20) NOT NULL,
++    reason_code VARCHAR(50) NOT NULL,
++    journal_entry_id BIGINT,
++    first_seen_at TIMESTAMP WITH TIME ZONE NOT NULL,
++    last_replay_at TIMESTAMP WITH TIME ZONE,
++    last_replay_actor VARCHAR(100),
++    replay_attempts INTEGER NOT NULL DEFAULT 0,
++    version BIGINT NOT NULL DEFAULT 0,
++    CONSTRAINT uk_journal_event_quarantine_record
++        UNIQUE (source_topic, source_partition, source_offset),
++    CONSTRAINT ck_journal_event_quarantine_source
++        CHECK (source_partition >= 0 AND source_offset >= 0),
++    CONSTRAINT ck_journal_event_quarantine_status
++        CHECK (status IN ('QUARANTINED', 'REPLAYED')),
++    CONSTRAINT ck_journal_event_quarantine_reason
++        CHECK (reason_code = 'NO_MATCHING_RULE'),
++    CONSTRAINT ck_journal_event_quarantine_replay_attempts
++        CHECK (replay_attempts >= 0),
++    CONSTRAINT ck_journal_event_quarantine_resolution
++        CHECK ((status = 'QUARANTINED' AND journal_entry_id IS NULL)
++            OR (status = 'REPLAYED' AND journal_entry_id IS NOT NULL)),
++    CONSTRAINT fk_journal_event_quarantine_journal
++        FOREIGN KEY (journal_entry_id) REFERENCES journal_entries (id)
++);
++
++CREATE INDEX idx_journal_event_quarantine_completeness
++    ON journal_event_quarantine (status, first_seen_at);
+diff --git a/journal-ledger/core/src/test/java/com/ho/account/journalledger/application/service/journal/KafkaJournalEventServiceTest.java b/journal-ledger/core/src/test/java/com/ho/account/journalledger/application/service/journal/KafkaJournalEventServiceTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3e21a0c2916d8a0a49292823b25f25027567552d
+--- /dev/null
++++ b/journal-ledger/core/src/test/java/com/ho/account/journalledger/application/service/journal/KafkaJournalEventServiceTest.java
+@@ -0,0 +1,136 @@
++package com.ho.account.journalledger.application.service.journal;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.mockito.ArgumentMatchers.any;
++import static org.mockito.Mockito.never;
++import static org.mockito.Mockito.verify;
++import static org.mockito.Mockito.when;
++
++import com.ho.account.journalledger.application.port.in.JournalUseCase;
++import com.ho.account.journalledger.application.port.in.KafkaJournalEventUseCase;
++import com.ho.account.journalledger.application.port.out.JournalEventPayloadCodec;
++import com.ho.account.journalledger.application.port.out.JournalEventQuarantinePort;
++import com.ho.account.journalledger.domain.journal.domain.JournalEntry;
++import com.ho.account.journalledger.domain.journal.domain.JournalEventQuarantine;
++import java.time.Instant;
++import java.time.LocalDate;
++import java.util.Map;
++import java.util.Optional;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.extension.ExtendWith;
++import org.mockito.ArgumentCaptor;
++import org.mockito.Mock;
++import org.mockito.junit.jupiter.MockitoExtension;
++
++@ExtendWith(MockitoExtension.class)
++class KafkaJournalEventServiceTest {
++
++    @Mock JournalUseCase journals;
++    @Mock JournalEventQuarantinePort quarantinePort;
++    @Mock JournalEventPayloadCodec codec;
++    private KafkaJournalEventService service;
++
++    @BeforeEach
++    void setUp() {
++        service = new KafkaJournalEventService(journals, quarantinePort, codec);
++    }
++
++    @Test
++    void noRulePersistsBrokerIdentifiedCompletenessException() {
++        Map<String, Object> event = Map.of("ruleCode", "NO_RULE", "amount", "10.00");
++        when(journals.createJournalEntryFromEvent(event, LocalDate.of(2026, 9, 28)))
++                .thenReturn(Optional.empty());
++        when(codec.encode(event)).thenReturn("{\"ruleCode\":\"NO_RULE\"}");
++        when(quarantinePort.save(any())).thenAnswer(invocation -> invocation.getArgument(0));
++
++        var result = service.process(
++                new KafkaJournalEventUseCase.BrokerRecord("transaction-events", 3, 769L),
++                event,
++                LocalDate.of(2026, 9, 28));
++
++        assertThat(result.disposition())
++                .isEqualTo(KafkaJournalEventUseCase.ProcessingResult.Disposition.QUARANTINED);
++        ArgumentCaptor<JournalEventQuarantine> saved = ArgumentCaptor.forClass(JournalEventQuarantine.class);
++        verify(quarantinePort).save(saved.capture());
++        assertThat(saved.getValue().getSourceTopic()).isEqualTo("transaction-events");
++        assertThat(saved.getValue().getSourcePartition()).isEqualTo(3);
++        assertThat(saved.getValue().getSourceOffset()).isEqualTo(769L);
++        assertThat(saved.getValue().getReasonCode()).isEqualTo("NO_MATCHING_RULE");
++    }
++
++    @Test
++    void duplicateBrokerCoordinateDoesNotEvaluateOrPersistAgain() {
++        JournalEventQuarantine existing = JournalEventQuarantine.unmatched(
++                "transaction-events", 3, 769L, "{}",
++                LocalDate.of(2026, 9, 28), Instant.parse("2026-09-28T00:00:00Z"));
++        when(quarantinePort.findByBrokerRecord("transaction-events", 3, 769L))
++                .thenReturn(Optional.of(existing));
++
++        var result = service.process(
++                new KafkaJournalEventUseCase.BrokerRecord("transaction-events", 3, 769L),
++                Map.of("ruleCode", "NOW_REPAIRED"),
++                LocalDate.of(2026, 9, 28));
++
++        assertThat(result.disposition())
++                .isEqualTo(KafkaJournalEventUseCase.ProcessingResult.Disposition.ALREADY_QUARANTINED);
++        verify(journals, never()).createJournalEntryFromEvent(any(), any());
++        verify(quarantinePort, never()).save(any());
++    }
++
++    @Test
++    void replayWithoutRepairedRuleRemainsVisibleAndRecordsAttempt() {
++        JournalEventQuarantine quarantine = JournalEventQuarantine.unmatched(
++                "transaction-events", 0, 1L, "{\"ruleCode\":\"NO_RULE\"}",
++                LocalDate.of(2026, 9, 28), Instant.parse("2026-09-28T00:00:00Z"));
++        Map<String, Object> decoded = Map.of("ruleCode", "NO_RULE");
++        when(quarantinePort.findByIdForUpdate(1L)).thenReturn(Optional.of(quarantine));
++        when(codec.decode(quarantine.getPayloadJson())).thenReturn(decoded);
++        when(journals.createJournalEntryFromEvent(decoded, quarantine.getAccountingDate()))
++                .thenReturn(Optional.empty());
++
++        var result = service.replay(1L, " accounting-admin ");
++
++        assertThat(result.replayed()).isFalse();
++        assertThat(quarantine.getReplayAttempts()).isOne();
++        assertThat(quarantine.getLastReplayActor()).isEqualTo("accounting-admin");
++        verify(quarantinePort).save(quarantine);
++    }
++
++    @Test
++    void repairedRuleAtomicallyLinksCreatedJournalToLockedQuarantine() {
++        JournalEventQuarantine quarantine = JournalEventQuarantine.unmatched(
++                "transaction-events", 0, 1L, "{\"ruleCode\":\"RULE\"}",
++                LocalDate.of(2026, 9, 28), Instant.parse("2026-09-28T00:00:00Z"));
++        JournalEntry journal = new JournalEntry();
++        journal.setId(99L);
++        Map<String, Object> decoded = Map.of("ruleCode", "RULE");
++        when(quarantinePort.findByIdForUpdate(1L)).thenReturn(Optional.of(quarantine));
++        when(codec.decode(quarantine.getPayloadJson())).thenReturn(decoded);
++        when(journals.createJournalEntryFromEvent(decoded, quarantine.getAccountingDate()))
++                .thenReturn(Optional.of(journal));
++
++        var result = service.replay(1L, "accounting-admin");
++
++        assertThat(result.replayed()).isTrue();
++        assertThat(result.newlyCreated()).isTrue();
++        assertThat(quarantine.getJournalEntryId()).isEqualTo(99L);
++        verify(quarantinePort).findByIdForUpdate(1L);
++        verify(quarantinePort).save(quarantine);
++    }
++
++    @Test
++    void completenessUsesOneAggregateSnapshotFromTheOutputPort() {
++        var oldest = Instant.parse("2026-09-28T00:00:00Z");
++        when(quarantinePort.summarizeCompleteness()).thenReturn(
++                new JournalEventQuarantinePort.CompletenessSnapshot(
++                        2L, 5L, Optional.of(oldest)));
++
++        var summary = service.completenessSummary();
++
++        assertThat(summary.quarantinedCount()).isEqualTo(2L);
++        assertThat(summary.replayedCount()).isEqualTo(5L);
++        assertThat(summary.oldestUnresolvedAt()).contains(oldest);
++        verify(quarantinePort).summarizeCompleteness();
++    }
++}
+diff --git a/journal-ledger/core/src/test/java/com/ho/account/journalledger/infrastructure/persistence/JournalEventQuarantineMigrationTest.java b/journal-ledger/core/src/test/java/com/ho/account/journalledger/infrastructure/persistence/JournalEventQuarantineMigrationTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..f673e95a5ce3778774e37542aa6690ad45d17b4b
+--- /dev/null
++++ b/journal-ledger/core/src/test/java/com/ho/account/journalledger/infrastructure/persistence/JournalEventQuarantineMigrationTest.java
+@@ -0,0 +1,49 @@
++package com.ho.account.journalledger.infrastructure.persistence;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import org.flywaydb.core.Flyway;
++import org.junit.jupiter.api.Test;
++import org.springframework.dao.DataIntegrityViolationException;
++import org.springframework.jdbc.core.JdbcTemplate;
++
++class JournalEventQuarantineMigrationTest {
++
++    @Test
++    void cleanMigrationEnforcesBrokerIdentityAndResolutionState() {
++        PostingTestDatabase database = PostingTestDatabase.create();
++        Flyway.configure().dataSource(database.dataSource())
++                .locations("classpath:db/journal-migration")
++                .schemas(database.schema())
++                .target("18")
++                .load()
++                .migrate();
++        JdbcTemplate jdbc = new JdbcTemplate(database.dataSource());
++
++        jdbc.update("""
++                INSERT INTO journal_event_quarantine
++                    (source_topic, source_partition, source_offset, payload_json, accounting_date,
++                     status, reason_code, first_seen_at, replay_attempts, version)
++                VALUES ('transaction-events', 0, 769, '{}', '2026-09-28',
++                        'QUARANTINED', 'NO_MATCHING_RULE', CURRENT_TIMESTAMP, 0, 0)
++                """);
++
++        assertThatThrownBy(() -> jdbc.update("""
++                INSERT INTO journal_event_quarantine
++                    (source_topic, source_partition, source_offset, payload_json, accounting_date,
++                     status, reason_code, first_seen_at, replay_attempts, version)
++                VALUES ('transaction-events', 0, 769, '{}', '2026-09-28',
++                        'QUARANTINED', 'NO_MATCHING_RULE', CURRENT_TIMESTAMP, 0, 0)
++                """))
++                .isInstanceOf(DataIntegrityViolationException.class);
++        assertThatThrownBy(() -> jdbc.update("""
++                UPDATE journal_event_quarantine SET status = 'REPLAYED'
++                WHERE source_topic = 'transaction-events' AND source_partition = 0 AND source_offset = 769
++                """))
++                .isInstanceOf(DataIntegrityViolationException.class);
++        assertThat(jdbc.queryForObject(
++                "SELECT COUNT(*) FROM journal_event_quarantine WHERE status = 'QUARANTINED'",
++                Integer.class)).isOne();
++    }
++}

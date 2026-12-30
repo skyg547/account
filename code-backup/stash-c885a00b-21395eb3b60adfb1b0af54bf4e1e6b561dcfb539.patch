@@ -1,0 +1,218 @@
+diff --git a/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetDepreciationBatchConfig.java b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetDepreciationBatchConfig.java
+index 8721d68aed76a076100104e2fdc6f29dd7513c98..015aa98d96b6f103e3ac4007e74c6b6bf4ba2a2d 100644
+--- a/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetDepreciationBatchConfig.java
++++ b/asset-lease/batch/src/main/java/com/ho/account/asset/batch/AssetDepreciationBatchConfig.java
+@@ -8,6 +8,9 @@
+ import lombok.RequiredArgsConstructor;
+ import lombok.extern.slf4j.Slf4j;
+ import org.springframework.batch.core.Job;
++import org.springframework.batch.core.JobParameter;
++import org.springframework.batch.core.JobParametersInvalidException;
++import org.springframework.batch.core.JobParametersValidator;
+ import org.springframework.batch.core.Step;
+ import org.springframework.batch.core.configuration.annotation.StepScope;
+ import org.springframework.batch.core.job.builder.JobBuilder;
+@@ -37,17 +40,48 @@
+ @RequiredArgsConstructor
+ public class AssetDepreciationBatchConfig {
+ 
++    static final String TARGET_DATE_PARAMETER = "targetDate";
++
+     private final FixedAssetRepository fixedAssetRepository;
+     private final DepreciationPipeline depreciationPipeline;
+     private final AssetPersistencePort assetPersistencePort;
+ 
+     @Bean
+-    public Job assetDepreciationJob(JobRepository jobRepository, Step fixedAssetBulkStep) {
++    public Job assetDepreciationJob(JobRepository jobRepository,
++                                    Step fixedAssetBulkStep,
++                                    JobParametersValidator assetDepreciationJobParametersValidator) {
+         return new JobBuilder("assetDepreciationJob", jobRepository)
++                .validator(assetDepreciationJobParametersValidator)
+                 .start(fixedAssetBulkStep)
+                 .build();
+     }
+ 
++    /**
++     * {@code targetDate} is the stable identifying parameter for a depreciation run.
++     * A completed instance cannot be repeated with the same date; a failed instance
++     * can be restarted with the same date from Spring Batch metadata.
++     */
++    @Bean
++    public JobParametersValidator assetDepreciationJobParametersValidator() {
++        return parameters -> {
++            JobParameter<?> targetDate = parameters.getParameter(TARGET_DATE_PARAMETER);
++            if (targetDate == null || !(targetDate.getValue() instanceof String value) || value.isBlank()) {
++                throw new JobParametersInvalidException(
++                        "JobParameter targetDate(yyyy-MM-dd) is required for assetDepreciationJob");
++            }
++            if (!targetDate.isIdentifying()) {
++                throw new JobParametersInvalidException(
++                        "JobParameter targetDate must be identifying for assetDepreciationJob restart safety");
++            }
++            try {
++                LocalDate.parse(value);
++            } catch (RuntimeException exception) {
++                throw new JobParametersInvalidException(
++                        "JobParameter targetDate must use ISO yyyy-MM-dd format");
++            }
++        };
++    }
++
+     @Bean
+     public Step fixedAssetBulkStep(JobRepository jobRepository,
+                                    PlatformTransactionManager transactionManager,
+@@ -80,7 +114,7 @@ public ItemProcessor<FixedAsset, FixedAsset> assetProcessor() {
+     @Bean
+     @StepScope
+     public ItemWriter<FixedAsset> assetBulkWriter(
+-            @Value("#{jobParameters['targetDate']}") String targetDateParameter) {
++            @Value("#{jobParameters['" + TARGET_DATE_PARAMETER + "']}") String targetDateParameter) {
+         LocalDate targetDate = requireTargetDate(targetDateParameter);
+         return items -> {
+             List<FixedAsset> assets = new ArrayList<>();
+@@ -100,4 +134,4 @@ private LocalDate requireTargetDate(String targetDateParameter) {
+         }
+         return LocalDate.parse(targetDateParameter);
+     }
+-}
+\ No newline at end of file
++}
+diff --git a/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetDepreciationJobRestartTest.java b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetDepreciationJobRestartTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..21e6861418c210cd7c61b0f614f497d72903838b
+--- /dev/null
++++ b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetDepreciationJobRestartTest.java
+@@ -0,0 +1,77 @@
++package com.ho.account.asset.batch;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import java.util.Map;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.batch.core.BatchStatus;
++import org.springframework.batch.core.Job;
++import org.springframework.batch.core.JobExecution;
++import org.springframework.batch.core.JobParameter;
++import org.springframework.batch.core.JobParameters;
++import org.springframework.batch.core.JobParametersBuilder;
++import org.springframework.batch.core.JobParametersInvalidException;
++import org.springframework.batch.core.launch.JobLauncher;
++import org.springframework.batch.core.repository.JobInstanceAlreadyCompleteException;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Qualifier;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.test.context.ActiveProfiles;
++
++@ActiveProfiles("local")
++@SpringBootTest(
++        webEnvironment = SpringBootTest.WebEnvironment.NONE,
++        properties = {
++                "spring.datasource.url=jdbc:h2:mem:asset-depreciation-job-restart",
++                "spring.jpa.hibernate.ddl-auto=create-drop",
++                "spring.jpa.show-sql=false",
++                "spring.batch.jdbc.initialize-schema=always",
++                "spring.batch.job.enabled=false",
++                "spring.cloud.discovery.enabled=false",
++                "eureka.client.enabled=false",
++                "spring.kafka.listener.auto-startup=false"
++        })
++class AssetDepreciationJobRestartTest {
++
++    @Autowired
++    private JobLauncher jobLauncher;
++
++    @Autowired
++    @Qualifier("assetDepreciationJob")
++    private Job job;
++
++    @Test
++    void validatesIdentifyingDateAndUsesItAsTheRestartBoundary() throws Exception {
++
++        assertThatThrownBy(() -> jobLauncher.run(job, new JobParameters()))
++                .isInstanceOf(JobParametersInvalidException.class)
++                .hasMessageContaining("targetDate");
++
++        JobParameters nonIdentifyingDate = new JobParameters(Map.of(
++                AssetDepreciationBatchConfig.TARGET_DATE_PARAMETER,
++                new JobParameter<>("2026-08-11", String.class, false)));
++        assertThatThrownBy(() -> jobLauncher.run(job, nonIdentifyingDate))
++                .isInstanceOf(JobParametersInvalidException.class)
++                .hasMessageContaining("identifying");
++
++        JobParameters firstDate = identifyingDate("2026-08-11");
++        JobExecution firstExecution = jobLauncher.run(job, firstDate);
++        assertThat(firstExecution.getStatus()).isEqualTo(BatchStatus.COMPLETED);
++
++        assertThatThrownBy(() -> jobLauncher.run(job, firstDate))
++                .isInstanceOf(JobInstanceAlreadyCompleteException.class);
++
++        JobExecution nextDateExecution = jobLauncher.run(job, identifyingDate("2026-08-12"));
++        assertThat(nextDateExecution.getStatus()).isEqualTo(BatchStatus.COMPLETED);
++        assertThat(nextDateExecution.getJobInstance().getInstanceId())
++                .isNotEqualTo(firstExecution.getJobInstance().getInstanceId());
++    }
++
++    private JobParameters identifyingDate(String targetDate) {
++        return new JobParametersBuilder()
++                .addString(AssetDepreciationBatchConfig.TARGET_DATE_PARAMETER, targetDate, true)
++                .toJobParameters();
++    }
++}
+diff --git a/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetLeaseBatchLocalContextTest.java b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetLeaseBatchLocalContextTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..56a30a67cc3398969b735f1133def8f267632ec3
+--- /dev/null
++++ b/asset-lease/batch/src/test/java/com/ho/account/asset/batch/AssetLeaseBatchLocalContextTest.java
+@@ -0,0 +1,49 @@
++package com.ho.account.asset.batch;
++
++import static org.assertj.core.api.Assertions.assertThat;
++
++import org.junit.jupiter.api.Test;
++import org.springframework.batch.core.configuration.JobRegistry;
++import org.springframework.batch.core.explore.JobExplorer;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.autoconfigure.batch.JobLauncherApplicationRunner;
++import org.springframework.boot.test.context.SpringBootTest;
++import org.springframework.context.ConfigurableApplicationContext;
++import org.springframework.context.annotation.AnnotationConfigApplicationContext;
++import org.springframework.test.context.ActiveProfiles;
++
++@ActiveProfiles("local")
++@SpringBootTest(
++        webEnvironment = SpringBootTest.WebEnvironment.NONE,
++        properties = {
++                "spring.datasource.url=jdbc:h2:mem:asset-lease-batch-local-context",
++                "spring.jpa.hibernate.ddl-auto=create-drop",
++                "spring.jpa.show-sql=false",
++                "spring.batch.jdbc.initialize-schema=always",
++                "spring.batch.job.enabled=false",
++                "spring.cloud.discovery.enabled=false",
++                "eureka.client.enabled=false",
++                "spring.kafka.listener.auto-startup=false"
++        })
++class AssetLeaseBatchLocalContextTest {
++
++    @Autowired
++    private ConfigurableApplicationContext context;
++
++    @Autowired
++    private JobRegistry jobRegistry;
++
++    @Autowired
++    private JobExplorer jobExplorer;
++
++    @Test
++    void startsAsNonWebLocalH2ContextWithoutLaunchingBusinessJob() throws Exception {
++
++        assertThat(context).isInstanceOf(AnnotationConfigApplicationContext.class);
++        assertThat(context.isActive()).isTrue();
++        assertThat(context.getEnvironment().matchesProfiles("local")).isTrue();
++        assertThat(context.getBeansOfType(JobLauncherApplicationRunner.class)).isEmpty();
++        assertThat(jobRegistry.getJobNames()).containsExactly("assetDepreciationJob");
++        assertThat(jobExplorer.getJobInstanceCount("assetDepreciationJob")).isZero();
++    }
++}

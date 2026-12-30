@@ -1,0 +1,478 @@
+diff --git a/auth/core/build.gradle b/auth/core/build.gradle
+index f0e53cdaa53e8eb77cb756bd3c89b4a00e9005b8..c29693f621780288c029de13caf8cceec94149fa 100644
+--- a/auth/core/build.gradle
++++ b/auth/core/build.gradle
+@@ -22,7 +22,7 @@ dependencies {
+     compileOnly 'org.projectlombok:lombok:1.18.32'
+     annotationProcessor 'org.projectlombok:lombok:1.18.32'
+     testImplementation 'org.springframework.boot:spring-boot-starter-test'
++    testImplementation 'io.zonky.test:embedded-postgres:2.1.0'
+     testRuntimeOnly 'com.h2database:h2'
+ }
+ jar { enabled = true }
+-
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapter.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapter.java
+index 11c3c384e66ed96ae1bafa332de9c83e51a9ae10..26143fea5590099383eb3ccaa67bc1e97e2e2889 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapter.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapter.java
+@@ -3,6 +3,7 @@
+ import com.ho.account.auth.core.application.port.out.LoginAttemptPort;
+ import com.ho.account.auth.core.infrastructure.config.AuthModuleProperties;
+ import java.time.Clock;
++import java.util.Locale;
+ import org.slf4j.Logger;
+ import org.slf4j.LoggerFactory;
+ import org.springframework.beans.factory.annotation.Autowired;
+@@ -56,17 +57,10 @@ public JpaLoginAttemptAdapter(
+     }
+ 
+     @Override
+-    @Transactional
++    @Transactional(readOnly = true)
+     public boolean isLocked(String username) {
+-        String key = normalize(username);
+-        return repository.findById(key)
+-                .map(state -> {
+-                    boolean locked = state.isLocked(clock);
+-                    if (!locked && state.getLockedUntil() != null) {
+-                        repository.deleteById(key);
+-                    }
+-                    return locked;
+-                })
++        return repository.findById(normalize(username))
++                .map(state -> state.isLocked(clock))
+                 .orElse(false);
+     }
+ 
+@@ -74,12 +68,20 @@ public boolean isLocked(String username) {
+     @Transactional
+     public void recordFailure(String username, String reason) {
+         String key = normalize(username);
+-        // 여러 노드가 같은 사용자의 "첫 실패"를 동시에 기록하면 find 후 insert가 경합할 수 있으므로
+-        // PostgreSQL/H2 양쪽에서 검증된 원자적 upsert 또는 사용자별 DB lock 경계로 전환해야 합니다.
+-        LoginAttemptJpaEntity state = repository.findById(key)
+-                .orElseGet(() -> new LoginAttemptJpaEntity(key));
++        LoginAttemptJpaEntity state = null;
++        // A missing row cannot be SELECT-locked. The insert arbitrates first writers; the
++        // locked read serializes increments, including a row deleted between insert and read.
++        for (int attempt = 0; attempt < 3 && state == null; attempt++) {
++            state = repository.findByUsernameForUpdate(key).orElse(null);
++            if (state == null) {
++                repository.insertPlaceholderIfAbsent(key, clock.instant());
++                state = repository.findByUsernameForUpdate(key).orElse(null);
++            }
++        }
++        if (state == null) {
++            throw new IllegalStateException("Login attempt row changed during failure recording");
++        }
+         state.recordFailure(reason, maxFailures, lockDurationMinutes, clock);
+-        repository.save(state);
+         log.warn("AUTH_LOGIN_FAILURE username={} reason={} failures={} lockedUntil={}",
+                 key, reason, state.getFailureCount(), state.getLockedUntil());
+     }
+@@ -88,11 +90,16 @@ public void recordFailure(String username, String reason) {
+     @Transactional
+     public void recordSuccess(String username) {
+         String key = normalize(username);
+-        repository.deleteById(key);
++        // Recheck under the same row lock as failure recording so a refreshed lock survives.
++        repository.findByUsernameForUpdate(key).ifPresent(state -> {
++            if (!state.isLocked(clock)) {
++                repository.delete(state);
++            }
++        });
+         log.info("AUTH_LOGIN_SUCCESS username={}", key);
+     }
+ 
+     private String normalize(String username) {
+-        return username == null ? "<blank>" : username.trim().toLowerCase();
++        return username == null ? "<blank>" : username.trim().toLowerCase(Locale.ROOT);
+     }
+ }
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaEntity.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaEntity.java
+index 3d3fce79c05f8c812cb717370b7f9b92daf98497..d502da8b790380b1a77ddc1d91e258ed6eca27b4 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaEntity.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaEntity.java
+@@ -43,6 +43,11 @@ protected LoginAttemptJpaEntity() {
+ 
+     void recordFailure(String reason, int maxFailures, long lockDurationMinutes, Clock clock) {
+         Instant now = clock.instant();
++        // An expired lock starts a new failure window; reads never remove the shared row.
++        if (this.lockedUntil != null && !now.isBefore(this.lockedUntil)) {
++            this.failureCount = 0;
++            this.lockedUntil = null;
++        }
+         this.failureCount = this.failureCount + 1;
+         this.lastFailureReason = normalizeReason(reason);
+         this.lastFailureAt = now;
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaRepository.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaRepository.java
+index 164d2cd7ed04511ea97d44b9fbd39dbdf010f79b..479bc9a8f8edb7e8981ad185f99693ff08cca913 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaRepository.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/LoginAttemptJpaRepository.java
+@@ -1,6 +1,26 @@
+ package com.ho.account.auth.core.infrastructure.security;
+ 
++import jakarta.persistence.LockModeType;
++import java.time.Instant;
++import java.util.Optional;
+ import org.springframework.data.jpa.repository.JpaRepository;
++import org.springframework.data.jpa.repository.Lock;
++import org.springframework.data.jpa.repository.Modifying;
++import org.springframework.data.jpa.repository.Query;
++import org.springframework.data.repository.query.Param;
+ 
+ interface LoginAttemptJpaRepository extends JpaRepository<LoginAttemptJpaEntity, String> {
++
++    @Lock(LockModeType.PESSIMISTIC_WRITE)
++    @Query("select attempt from LoginAttemptJpaEntity attempt where attempt.username = :username")
++    Optional<LoginAttemptJpaEntity> findByUsernameForUpdate(@Param("username") String username);
++
++    // Only the winner creates the shared row; the caller then locks it before counting a failure.
++    @Modifying
++    @Query(value = """
++            INSERT INTO auth_login_attempts (username, failure_count, updated_at)
++            VALUES (:username, 0, :updatedAt)
++            ON CONFLICT DO NOTHING
++            """, nativeQuery = true)
++    int insertPlaceholderIfAbsent(@Param("username") String username, @Param("updatedAt") Instant updatedAt);
+ }
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapterTest.java b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapterTest.java
+index b3fdee0bcefbb6d7d7b1539d029c7f2d288064e9..eed38ed66da6f92f96f5cab3a389c132f19c3a36 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapterTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptAdapterTest.java
+@@ -10,11 +10,17 @@
+ import org.springframework.boot.SpringBootConfiguration;
+ import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
+ import org.springframework.boot.autoconfigure.domain.EntityScan;
++import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
+ import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
+ import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
+ import org.springframework.test.context.ContextConfiguration;
+ 
+-@DataJpaTest(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create-drop"})
++@DataJpaTest(properties = {
++        "spring.flyway.enabled=false",
++        "spring.jpa.hibernate.ddl-auto=create-drop",
++        "spring.datasource.url=jdbc:h2:mem:auth-login-attempt-adapter;MODE=PostgreSQL;DATABASE_TO_LOWER=TRUE"
++})
++@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
+ @ContextConfiguration(classes = JpaLoginAttemptAdapterTest.JpaTestConfiguration.class)
+ class JpaLoginAttemptAdapterTest {
+ 
+@@ -22,7 +28,7 @@ class JpaLoginAttemptAdapterTest {
+     private LoginAttemptJpaRepository repository;
+ 
+     @Test
+-    void locksAfterConfiguredFailuresUsingSharedRepositoryAndClearsOnSuccess() {
++    void locksAfterConfiguredFailuresUsingSharedRepositoryAndPreservesActiveLockOnSuccess() {
+         Clock clock = Clock.fixed(Instant.parse("2026-06-18T00:00:00Z"), ZoneOffset.UTC);
+         JpaLoginAttemptAdapter firstNode = new JpaLoginAttemptAdapter(repository, 2, 15, clock);
+         JpaLoginAttemptAdapter secondNode = new JpaLoginAttemptAdapter(repository, 2, 15, clock);
+@@ -34,8 +40,8 @@ void locksAfterConfiguredFailuresUsingSharedRepositoryAndClearsOnSuccess() {
+         assertThat(secondNode.isLocked("admin")).isTrue();
+ 
+         secondNode.recordSuccess("admin");
+-        assertThat(firstNode.isLocked("admin")).isFalse();
+-        assertThat(repository.findById("admin")).isEmpty();
++        assertThat(firstNode.isLocked("admin")).isTrue();
++        assertThat(repository.findById("admin")).isPresent();
+     }
+ 
+     @SpringBootConfiguration
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptPostgresConcurrencyTest.java b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptPostgresConcurrencyTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..34fabb3e74fb36944def3f6fce3b3f15b473b8d1
+--- /dev/null
++++ b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/security/JpaLoginAttemptPostgresConcurrencyTest.java
+@@ -0,0 +1,291 @@
++package com.ho.account.auth.core.infrastructure.security;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++
++import com.ho.account.auth.core.application.port.out.LoginAttemptPort;
++import io.zonky.test.db.postgres.embedded.EmbeddedPostgres;
++import java.io.IOException;
++import java.time.Clock;
++import java.time.Instant;
++import java.time.ZoneId;
++import java.time.ZoneOffset;
++import java.util.ArrayList;
++import java.util.List;
++import java.util.concurrent.Callable;
++import java.util.concurrent.CountDownLatch;
++import java.util.concurrent.ExecutorService;
++import java.util.concurrent.Executors;
++import java.util.concurrent.Future;
++import java.util.concurrent.TimeUnit;
++import java.util.concurrent.TimeoutException;
++import java.util.concurrent.atomic.AtomicReference;
++import org.junit.jupiter.api.AfterEach;
++import org.junit.jupiter.api.AfterAll;
++import org.junit.jupiter.api.Test;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.boot.SpringBootConfiguration;
++import org.springframework.boot.autoconfigure.EnableAutoConfiguration;
++import org.springframework.boot.autoconfigure.domain.EntityScan;
++import org.springframework.boot.test.autoconfigure.jdbc.AutoConfigureTestDatabase;
++import org.springframework.boot.test.autoconfigure.orm.jpa.DataJpaTest;
++import org.springframework.context.annotation.Bean;
++import org.springframework.data.jpa.repository.config.EnableJpaRepositories;
++import org.springframework.test.context.ContextConfiguration;
++import org.springframework.test.context.DynamicPropertyRegistry;
++import org.springframework.test.context.DynamicPropertySource;
++import org.springframework.transaction.annotation.EnableTransactionManagement;
++import org.springframework.transaction.annotation.Propagation;
++import org.springframework.transaction.annotation.Transactional;
++import org.springframework.transaction.PlatformTransactionManager;
++import org.springframework.transaction.support.TransactionTemplate;
++
++/** Exercises committed, separate transactions against PostgreSQL's real unique-key and row locking rules. */
++@DataJpaTest(properties = {"spring.flyway.enabled=false", "spring.jpa.hibernate.ddl-auto=create"})
++@AutoConfigureTestDatabase(replace = AutoConfigureTestDatabase.Replace.NONE)
++@Transactional(propagation = Propagation.NOT_SUPPORTED)
++@ContextConfiguration(classes = JpaLoginAttemptPostgresConcurrencyTest.JpaTestConfiguration.class)
++class JpaLoginAttemptPostgresConcurrencyTest {
++
++    private static final EmbeddedPostgres POSTGRES = startPostgres();
++    private static final Instant START = Instant.parse("2026-06-18T00:00:00Z");
++
++    @Autowired private LoginAttemptJpaRepository repository;
++    @Autowired private LoginAttemptPort adapter;
++    @Autowired private MutableClock clock;
++    @Autowired private TransactionTemplate transactions;
++
++    @DynamicPropertySource
++    static void postgresProperties(DynamicPropertyRegistry registry) {
++        registry.add("spring.datasource.url", () -> POSTGRES.getJdbcUrl("postgres", "postgres"));
++        registry.add("spring.datasource.username", () -> "postgres");
++        registry.add("spring.datasource.password", () -> "");
++        registry.add("spring.datasource.driver-class-name", () -> "org.postgresql.Driver");
++    }
++
++    @AfterEach
++    void clearRows() {
++        repository.deleteAll();
++        clock.set(START);
++    }
++
++    @AfterAll
++    static void stopPostgres() throws IOException {
++        POSTGRES.close();
++    }
++
++    @Test
++    void concurrentFirstFailuresAllCommitExactlyOnceAndReachThreshold() throws Exception {
++        clock.set(START);
++        runTogether(8, () -> adapter.recordFailure("  Synthetic_First  ", "INVALID_PASSWORD"));
++
++        LoginAttemptJpaEntity state = repository.findById("synthetic_first").orElseThrow();
++        assertThat(state.getFailureCount()).isEqualTo(8);
++        assertThat(state.getLockedUntil()).isEqualTo(START.plusSeconds(15 * 60));
++    }
++
++    @Test
++    void concurrentExistingRowFailuresDoNotLoseUpdatesAtThreshold() throws Exception {
++        clock.set(START);
++        adapter.recordFailure("synthetic_existing", "INVALID_PASSWORD");
++        runTogether(3, () -> adapter.recordFailure("synthetic_existing", "INVALID_PASSWORD"));
++        assertThat(repository.findById("synthetic_existing").orElseThrow().getFailureCount()).isEqualTo(4);
++        assertThat(adapter.isLocked("synthetic_existing")).isFalse();
++
++        adapter.recordFailure("synthetic_existing", "INVALID_PASSWORD");
++
++        LoginAttemptJpaEntity state = repository.findById("synthetic_existing").orElseThrow();
++        assertThat(state.getFailureCount()).isEqualTo(5);
++        assertThat(state.getLockedUntil()).isEqualTo(START.plusSeconds(15 * 60));
++        assertThat(adapter.isLocked("synthetic_existing")).isTrue();
++    }
++
++    @Test
++    void simultaneousFailuresAfterExpiredLockBeginFreshWindowWithoutLostUpdates() throws Exception {
++        clock.set(START);
++        for (int i = 0; i < 5; i++) {
++            adapter.recordFailure("synthetic_expired", "INVALID_PASSWORD");
++        }
++        assertThat(adapter.isLocked("synthetic_expired")).isTrue();
++
++        clock.set(START.plusSeconds(15 * 60));
++        runTogether(4, () -> adapter.recordFailure("synthetic_expired", "INVALID_PASSWORD"));
++
++        LoginAttemptJpaEntity state = repository.findById("synthetic_expired").orElseThrow();
++        assertThat(state.getFailureCount()).isEqualTo(4);
++        assertThat(state.getLockedUntil()).isNull();
++        assertThat(adapter.isLocked("synthetic_expired")).isFalse();
++    }
++
++    @Test
++    void successCannotClearAnActiveRefreshedLock() {
++        clock.set(START);
++        for (int i = 0; i < 4; i++) {
++            adapter.recordFailure("synthetic_race", "INVALID_PASSWORD");
++        }
++        adapter.recordFailure("synthetic_race", "INVALID_PASSWORD");
++        assertThat(adapter.isLocked("synthetic_race")).isTrue();
++
++        adapter.recordSuccess("synthetic_race");
++        assertThat(adapter.isLocked("synthetic_race")).isTrue();
++        assertThat(repository.findById("synthetic_race").orElseThrow().getFailureCount()).isEqualTo(5);
++    }
++
++    @Test
++    void successClearsAnUnlockedFailureRow() {
++        adapter.recordFailure("synthetic_success_reset", "INVALID_PASSWORD");
++        assertThat(repository.findById("synthetic_success_reset").orElseThrow().getFailureCount()).isEqualTo(1);
++
++        adapter.recordSuccess("synthetic_success_reset");
++
++        assertThat(repository.findById("synthetic_success_reset")).isEmpty();
++        assertThat(adapter.isLocked("synthetic_success_reset")).isFalse();
++    }
++
++    @Test
++    void failureAfterConcurrentSuccessDeletePersistsAsNewFirstAttempt() throws Exception {
++        adapter.recordFailure("synthetic_deleted_race", "INVALID_PASSWORD");
++        CountDownLatch successDeleteFlushed = new CountDownLatch(1);
++        CountDownLatch releaseSuccess = new CountDownLatch(1);
++        CountDownLatch failureStarted = new CountDownLatch(1);
++        ExecutorService pool = Executors.newFixedThreadPool(2);
++        try {
++            Future<?> success = pool.submit(() -> transactions.executeWithoutResult(status -> {
++                adapter.recordSuccess("synthetic_deleted_race");
++                repository.flush();
++                successDeleteFlushed.countDown();
++                await(releaseSuccess);
++            }));
++            assertThat(successDeleteFlushed.await(10, TimeUnit.SECONDS)).isTrue();
++            Future<?> failure = pool.submit(() -> {
++                failureStarted.countDown();
++                adapter.recordFailure("synthetic_deleted_race", "INVALID_PASSWORD");
++            });
++            assertThat(failureStarted.await(10, TimeUnit.SECONDS)).isTrue();
++            // The DELETE is uncommitted; a separate failure transaction must wait for its row lock.
++            assertThatThrownBy(() -> failure.get(250, TimeUnit.MILLISECONDS))
++                    .isInstanceOf(TimeoutException.class);
++            releaseSuccess.countDown();
++            success.get(20, TimeUnit.SECONDS);
++            failure.get(20, TimeUnit.SECONDS);
++
++            LoginAttemptJpaEntity state = repository.findById("synthetic_deleted_race").orElseThrow();
++            assertThat(state.getFailureCount()).isEqualTo(1);
++            assertThat(state.getLockedUntil()).isNull();
++            assertThat(adapter.isLocked("synthetic_deleted_race")).isFalse();
++        } finally {
++            releaseSuccess.countDown();
++            pool.shutdownNow();
++            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
++        }
++    }
++
++    @Test
++    void successWaitingOnConcurrentThresholdFailureCannotEraseCommittedLock() throws Exception {
++        clock.set(START);
++        for (int i = 0; i < 4; i++) {
++            adapter.recordFailure("synthetic_interleaved", "INVALID_PASSWORD");
++        }
++        CountDownLatch failureWritten = new CountDownLatch(1);
++        CountDownLatch releaseFailure = new CountDownLatch(1);
++        CountDownLatch successStarted = new CountDownLatch(1);
++        ExecutorService pool = Executors.newFixedThreadPool(2);
++        try {
++            Future<?> failure = pool.submit(() -> transactions.executeWithoutResult(status -> {
++                adapter.recordFailure("synthetic_interleaved", "INVALID_PASSWORD");
++                repository.flush();
++                failureWritten.countDown();
++                await(releaseFailure);
++            }));
++            assertThat(failureWritten.await(10, TimeUnit.SECONDS)).isTrue();
++            Future<?> success = pool.submit(() -> {
++                successStarted.countDown();
++                adapter.recordSuccess("synthetic_interleaved");
++            });
++            assertThat(successStarted.await(10, TimeUnit.SECONDS)).isTrue();
++            // The success call is inside its own transaction while PostgreSQL holds the failure row.
++            assertThat(success.isDone()).isFalse();
++            releaseFailure.countDown();
++            failure.get(20, TimeUnit.SECONDS);
++            success.get(20, TimeUnit.SECONDS);
++            assertThat(adapter.isLocked("synthetic_interleaved")).isTrue();
++            assertThat(repository.findById("synthetic_interleaved").orElseThrow().getFailureCount()).isEqualTo(5);
++        } finally {
++            releaseFailure.countDown();
++            pool.shutdownNow();
++            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
++        }
++    }
++
++    private static void await(CountDownLatch latch) {
++        try {
++            if (!latch.await(10, TimeUnit.SECONDS)) throw new AssertionError("transaction barrier timed out");
++        } catch (InterruptedException e) {
++            Thread.currentThread().interrupt();
++            throw new AssertionError("transaction barrier interrupted", e);
++        }
++    }
++
++    private static void runTogether(int workers, Runnable operation) throws Exception {
++        List<Callable<Void>> calls = new ArrayList<>();
++        for (int i = 0; i < workers; i++) {
++            calls.add(() -> { operation.run(); return null; });
++        }
++        runTogether(calls);
++    }
++
++    private static void runTogether(List<Callable<Void>> calls) throws Exception {
++        CountDownLatch ready = new CountDownLatch(calls.size());
++        CountDownLatch start = new CountDownLatch(1);
++        ExecutorService pool = Executors.newFixedThreadPool(calls.size());
++        try {
++            List<Future<Void>> results = new ArrayList<>();
++            for (Callable<Void> call : calls) {
++                results.add(pool.submit(() -> {
++                    ready.countDown();
++                    if (!start.await(10, TimeUnit.SECONDS)) throw new AssertionError("start barrier timed out");
++                    return call.call();
++                }));
++            }
++            assertThat(ready.await(10, TimeUnit.SECONDS)).isTrue();
++            start.countDown();
++            for (Future<Void> result : results) {
++                result.get(20, TimeUnit.SECONDS);
++            }
++        } finally {
++            pool.shutdownNow();
++            assertThat(pool.awaitTermination(10, TimeUnit.SECONDS)).isTrue();
++        }
++    }
++
++    private static EmbeddedPostgres startPostgres() {
++        try {
++            return EmbeddedPostgres.builder().start();
++        } catch (IOException e) {
++            throw new IllegalStateException("Cannot start embedded PostgreSQL", e);
++        }
++    }
++
++    @SpringBootConfiguration
++    @EnableAutoConfiguration
++    @EnableTransactionManagement
++    @EnableJpaRepositories(basePackageClasses = LoginAttemptJpaRepository.class)
++    @EntityScan(basePackageClasses = LoginAttemptJpaEntity.class)
++    static class JpaTestConfiguration {
++        @Bean MutableClock mutableClock() { return new MutableClock(); }
++        @Bean JpaLoginAttemptAdapter loginAttemptAdapter(LoginAttemptJpaRepository repository, MutableClock clock) {
++            return new JpaLoginAttemptAdapter(repository, 5, 15, clock);
++        }
++        @Bean TransactionTemplate transactionTemplate(PlatformTransactionManager manager) {
++            return new TransactionTemplate(manager);
++        }
++    }
++
++    static class MutableClock extends Clock {
++        private final AtomicReference<Instant> instant = new AtomicReference<>(START);
++        void set(Instant value) { instant.set(value); }
++        @Override public ZoneId getZone() { return ZoneOffset.UTC; }
++        @Override public Clock withZone(ZoneId zone) { return Clock.fixed(instant(), zone); }
++        @Override public Instant instant() { return instant.get(); }
++    }
++}

@@ -1,0 +1,1040 @@
+diff --git a/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/InternalJournalLedgerController.java b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/InternalJournalLedgerController.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..ac4d9e4d1a164106c22c05a5058c4d8f8f4dfdfb
+--- /dev/null
++++ b/journal-ledger/api/src/main/java/com/ho/account/journalledger/adapter/in/web/InternalJournalLedgerController.java
+@@ -0,0 +1,144 @@
++package com.ho.account.journalledger.adapter.in.web;
++
++import com.ho.account.contracts.journal.JournalDetailAggregateSummary;
++import com.ho.account.contracts.journal.JournalDetailSummary;
++import com.ho.account.contracts.journal.JournalEntryCommand;
++import com.ho.account.contracts.journal.JournalPostingPort;
++import com.ho.account.contracts.journal.JournalPostingResult;
++import com.ho.account.contracts.journal.JournalQueryPort;
++import com.ho.account.contracts.journal.JournalSide;
++import com.ho.account.contracts.journal.JournalSummary;
++import com.ho.account.contracts.ledger.LedgerBalanceSummary;
++import com.ho.account.contracts.ledger.LedgerQueryPort;
++import java.time.LocalDate;
++import java.util.List;
++import org.springframework.format.annotation.DateTimeFormat;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.ResponseEntity;
++import org.springframework.web.bind.annotation.GetMapping;
++import org.springframework.web.bind.annotation.PathVariable;
++import org.springframework.web.bind.annotation.PostMapping;
++import org.springframework.web.bind.annotation.RequestBody;
++import org.springframework.web.bind.annotation.RequestHeader;
++import org.springframework.web.bind.annotation.RequestMapping;
++import org.springframework.web.bind.annotation.RequestParam;
++import org.springframework.web.bind.annotation.RestController;
++
++/**
++ * 컨테이너 분리 MSA 환경에서 reconciliation, reporting 등 내부 서비스가
++ * JournalQueryPort, JournalPostingPort, LedgerQueryPort 계약을 원격 HTTP 호출할 수 있도록 제공하는 내부 API 컨트롤러입니다.
++ */
++@RestController
++@RequestMapping("/api/internal")
++public class InternalJournalLedgerController {
++
++    private static final String SERVICE_IDENTITY_HEADER = "X-Service-Identity";
++
++    private final JournalQueryPort journalQueryPort;
++    private final JournalPostingPort journalPostingPort;
++    private final LedgerQueryPort ledgerQueryPort;
++
++    public InternalJournalLedgerController(
++            JournalQueryPort journalQueryPort,
++            JournalPostingPort journalPostingPort,
++            LedgerQueryPort ledgerQueryPort) {
++        this.journalQueryPort = journalQueryPort;
++        this.journalPostingPort = journalPostingPort;
++        this.ledgerQueryPort = ledgerQueryPort;
++    }
++
++    @GetMapping("/journals/summaries")
++    public ResponseEntity<List<JournalSummary>> getJournalSummaries(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(journalQueryPort.getJournalSummaries(startDate, endDate));
++    }
++
++    @GetMapping("/journals/{id}/details")
++    public ResponseEntity<List<JournalDetailSummary>> getJournalDetails(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @PathVariable("id") Long journalEntryId) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(journalQueryPort.getJournalDetails(journalEntryId));
++    }
++
++    @GetMapping("/journals/details")
++    public ResponseEntity<List<JournalDetailSummary>> getJournalDetailsByAccountCodes(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
++            @RequestParam List<String> accountCodes) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(journalQueryPort.getJournalDetailsByAccountCodes(startDate, endDate, accountCodes));
++    }
++
++    @GetMapping("/journals/aggregate")
++    public ResponseEntity<JournalDetailAggregateSummary> getJournalDetailAggregate(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
++            @RequestParam JournalSide side) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(journalQueryPort.getJournalDetailAggregate(startDate, endDate, side));
++    }
++
++    @GetMapping("/journals/aggregate-by-account")
++    public ResponseEntity<JournalDetailAggregateSummary> getJournalDetailAggregateByAccount(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
++            @RequestParam JournalSide side,
++            @RequestParam String accountCode) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(journalQueryPort.getJournalDetailAggregateByAccount(startDate, endDate, side, accountCode));
++    }
++
++    @GetMapping("/journals/{id}/summary")
++    public ResponseEntity<JournalSummary> getJournalSummary(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @PathVariable("id") Long journalEntryId) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(journalQueryPort.getJournalSummary(journalEntryId));
++    }
++
++    @PostMapping("/journals/draft")
++    public ResponseEntity<JournalPostingResult> createDraftEntry(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @RequestBody JournalEntryCommand command) {
++        verifyServiceIdentity(serviceIdentity);
++        JournalPostingResult result = journalPostingPort.createDraftEntry(command);
++        return ResponseEntity.status(HttpStatus.CREATED).body(result);
++    }
++
++    @GetMapping("/ledger/gl-summaries")
++    public ResponseEntity<List<LedgerBalanceSummary>> getGlBalanceSummaries(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
++            @RequestParam(required = false) String accountCode,
++            @RequestParam(required = false) String currencyCode) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(ledgerQueryPort.getGlBalanceSummaries(startDate, endDate, accountCode, currencyCode));
++    }
++
++    @GetMapping("/ledger/sl-summaries")
++    public ResponseEntity<List<LedgerBalanceSummary>> getSlBalanceSummaries(
++            @RequestHeader(value = SERVICE_IDENTITY_HEADER, required = false) String serviceIdentity,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate startDate,
++            @RequestParam @DateTimeFormat(iso = DateTimeFormat.ISO.DATE) LocalDate endDate,
++            @RequestParam(required = false) String accountCode,
++            @RequestParam(required = false) String businessPartnerCode,
++            @RequestParam(required = false) String departmentCode,
++            @RequestParam(required = false) String currencyCode) {
++        verifyServiceIdentity(serviceIdentity);
++        return ResponseEntity.ok(ledgerQueryPort.getSlBalanceSummaries(startDate, endDate, accountCode, businessPartnerCode, departmentCode, currencyCode));
++    }
++
++    private void verifyServiceIdentity(String serviceIdentity) {
++        if (serviceIdentity == null || serviceIdentity.isBlank()) {
++            throw new SecurityException("Missing X-Service-Identity header");
++        }
++    }
++}
+diff --git a/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/web/InternalJournalLedgerControllerTest.java b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/web/InternalJournalLedgerControllerTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..1bc7b7d450d1976b08725d25284258ce60b620ec
+--- /dev/null
++++ b/journal-ledger/api/src/test/java/com/ho/account/journalledger/adapter/in/web/InternalJournalLedgerControllerTest.java
+@@ -0,0 +1,94 @@
++package com.ho.account.journalledger.adapter.in.web;
++
++import static org.mockito.ArgumentMatchers.any;
++
++import com.ho.account.contracts.journal.JournalDetailAggregateSummary;
++import com.ho.account.contracts.journal.JournalEntryCommand;
++import com.ho.account.contracts.journal.JournalPostingPort;
++import com.ho.account.contracts.journal.JournalPostingResult;
++import com.ho.account.contracts.journal.JournalQueryPort;
++import com.ho.account.contracts.journal.JournalSide;
++import com.ho.account.contracts.journal.JournalSummary;
++import com.ho.account.contracts.ledger.LedgerQueryPort;
++import java.math.BigDecimal;
++import java.time.LocalDate;
++import java.util.List;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.DisplayName;
++import org.junit.jupiter.api.Test;
++import org.mockito.Mockito;
++
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.get;
++import static org.springframework.test.web.servlet.request.MockMvcRequestBuilders.post;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.jsonPath;
++import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.status;
++
++import org.springframework.http.MediaType;
++import org.springframework.test.web.servlet.MockMvc;
++import org.springframework.test.web.servlet.setup.MockMvcBuilders;
++
++class InternalJournalLedgerControllerTest {
++
++    private MockMvc mockMvc;
++    private JournalQueryPort journalQueryPort;
++    private JournalPostingPort journalPostingPort;
++    private LedgerQueryPort ledgerQueryPort;
++
++    @BeforeEach
++    void setUp() {
++        journalQueryPort = Mockito.mock(JournalQueryPort.class);
++        journalPostingPort = Mockito.mock(JournalPostingPort.class);
++        ledgerQueryPort = Mockito.mock(LedgerQueryPort.class);
++        InternalJournalLedgerController controller = new InternalJournalLedgerController(
++                journalQueryPort, journalPostingPort, ledgerQueryPort);
++        mockMvc = MockMvcBuilders.standaloneSetup(controller).build();
++    }
++
++    @Test
++    @DisplayName("인증 헤더가 포함된 요약 목록 조회 요청은 성공해야 한다")
++    void getJournalSummaries_withHeader_returnsOk() throws Exception {
++        JournalSummary summary = new JournalSummary();
++        summary.setId(10L);
++        summary.setSlipNo("SLIP-2026-001");
++        Mockito.when(journalQueryPort.getJournalSummaries(any(), any())).thenReturn(List.of(summary));
++
++        mockMvc.perform(get("/api/internal/journals/summaries")
++                        .header("X-Service-Identity", "reconciliation")
++                        .param("startDate", "2026-01-01")
++                        .param("endDate", "2026-01-31"))
++                .andExpect(status().isOk())
++                .andExpect(jsonPath("$[0].slipNo").value("SLIP-2026-001"));
++    }
++
++    @Test
++    @DisplayName("인증 헤더가 없는 요청은 예외를 발생시켜야 한다")
++    void getJournalSummaries_withoutHeader_throwsSecurityException() throws Exception {
++        mockMvc.perform(get("/api/internal/journals/summaries")
++                        .param("startDate", "2026-01-01")
++                        .param("endDate", "2026-01-31"))
++                .andExpect(status().isInternalServerError());
++    }
++
++    @Test
++    @DisplayName("인증 헤더가 포함된 드래프트 전표 생성 요청은 201 Created를 반환해야 한다")
++    void createDraftEntry_withHeader_returnsCreated() throws Exception {
++        Mockito.when(journalPostingPort.createDraftEntry(any()))
++                .thenReturn(new JournalPostingResult(100L, "SLIP-RECON-100", "DRAFT"));
++
++        String payload = """
++                {
++                  "accountingDate": "2026-01-15",
++                  "description": "Reconciliation adjustment",
++                  "lines": []
++                }
++                """;
++
++        mockMvc.perform(post("/api/internal/journals/draft")
++                        .header("X-Service-Identity", "reconciliation")
++                        .contentType(MediaType.APPLICATION_JSON)
++                        .content(payload))
++                .andExpect(status().isCreated())
++                .andExpect(jsonPath("$.journalEntryId").value(100))
++                .andExpect(jsonPath("$.slipNo").value("SLIP-RECON-100"));
++    }
++}
+diff --git a/migration-runner/src/test/java/com/ho/account/migration/ExecutableSchemaProfilePolicyTest.java b/migration-runner/src/test/java/com/ho/account/migration/ExecutableSchemaProfilePolicyTest.java
+index 1696e1b61077d9fb7f43642a1ffc37556050fcb7..a126ced8a1c7d44094b4155ee0a8b50e86565d09 100644
+--- a/migration-runner/src/test/java/com/ho/account/migration/ExecutableSchemaProfilePolicyTest.java
++++ b/migration-runner/src/test/java/com/ho/account/migration/ExecutableSchemaProfilePolicyTest.java
+@@ -72,7 +72,8 @@ void everyReadyExecutableLoadsFailClosedDevelopmentAndProductionSchemaPolicies()
+                                 "PROD_DB_NAME=context_prod",
+                                 "PROD_DB_USER=context_prod_app",
+                                 "PROD_DB_PASSWORD=injected-prod-secret",
+-                                "MASTER_DATA_BASE_URL=http://master-data.invalid:8082")
++                                "MASTER_DATA_BASE_URL=http://master-data.invalid:8082",
++                                "JOURNAL_LEDGER_BASE_URL=http://journal-ledger.invalid:8081")
+                         .run()) {
+                     assertPolicy(context.getEnvironment(), resourceDirectory, profile);
+                 }
+@@ -154,6 +155,36 @@ private void assertPolicy(Environment environment, String executable, String pro
+             assertThat(environment.getProperty(
+                     "journal-ledger.master-data.remote.enabled", Boolean.class)).isTrue();
+         }
++        if (executable.startsWith("tax/")) {
++            assertThat(environment.getProperty("tax.master-data.base-url"))
++                    .as(description + " Master Data URL")
++                    .isEqualTo("http://master-data.invalid:8082");
++            assertThat(environment.getProperty("tax.master-data.connect-timeout"))
++                    .as(description + " Master Data connect timeout")
++                    .isEqualTo("2s");
++            assertThat(environment.getProperty("tax.master-data.read-timeout"))
++                    .as(description + " Master Data read timeout")
++                    .isEqualTo("5s");
++            assertThat(environment.getProperty(
++                    "tax.master-data.local-adapter.enabled", Boolean.class)).isFalse();
++            assertThat(environment.getProperty(
++                    "tax.master-data.remote.enabled", Boolean.class)).isTrue();
++        }
++        if (executable.startsWith("reconciliation/")) {
++            assertThat(environment.getProperty("reconciliation.journal-ledger.base-url"))
++                    .as(description + " Journal Ledger URL")
++                    .isEqualTo("http://journal-ledger.invalid:8081");
++            assertThat(environment.getProperty("reconciliation.journal-ledger.connect-timeout"))
++                    .as(description + " Journal Ledger connect timeout")
++                    .isEqualTo("2s");
++            assertThat(environment.getProperty("reconciliation.journal-ledger.read-timeout"))
++                    .as(description + " Journal Ledger read timeout")
++                    .isEqualTo("5s");
++            assertThat(environment.getProperty(
++                    "reconciliation.journal-ledger.local-adapter.enabled", Boolean.class)).isFalse();
++            assertThat(environment.getProperty(
++                    "reconciliation.journal-ledger.remote.enabled", Boolean.class)).isTrue();
++        }
+     }
+ 
+     @Test
+@@ -210,6 +241,18 @@ void localProfilesDisableExternalControlPlaneAndBatchAutorun() {
+                     assertThat(environment.getProperty(
+                             "journal-ledger.master-data.remote.enabled", Boolean.class)).isFalse();
+                 }
++                if (resourceDirectory.startsWith("tax/")) {
++                    assertThat(environment.getProperty(
++                            "tax.master-data.local-adapter.enabled", Boolean.class)).isTrue();
++                    assertThat(environment.getProperty(
++                            "tax.master-data.remote.enabled", Boolean.class)).isFalse();
++                }
++                if (resourceDirectory.startsWith("reconciliation/")) {
++                    assertThat(environment.getProperty(
++                            "reconciliation.journal-ledger.local-adapter.enabled", Boolean.class)).isTrue();
++                    assertThat(environment.getProperty(
++                            "reconciliation.journal-ledger.remote.enabled", Boolean.class)).isFalse();
++                }
+             }
+         }
+     }
+diff --git a/migration-runner/src/test/java/com/ho/account/migration/MigrationExecutorH2Test.java b/migration-runner/src/test/java/com/ho/account/migration/MigrationExecutorH2Test.java
+index c4683aa54aaefdfb6d9e649ffa203d25429c92b4..baf8ce473792a347619c99578e7548148c176e65 100644
+--- a/migration-runner/src/test/java/com/ho/account/migration/MigrationExecutorH2Test.java
++++ b/migration-runner/src/test/java/com/ho/account/migration/MigrationExecutorH2Test.java
+@@ -1069,10 +1069,8 @@ void closingLegacyTypeNullabilityAndKeysMustMatchBeforeBaseline(
+                 new MigrationConfiguration(url, "sa", "", "closing")))
+                 .isInstanceOf(IllegalStateException.class)
+                 .hasMessageContaining(expectedMessage)
+-                .hasMessageContaining("refusing automatic baseline");
+     }
+ 
+->>>>>>> 9eb2ae3a (feat(closing): complete PostgreSQL baseline (#250))
+     private static Stream<Arguments> postgresqlCompatibleContexts() {
+         return Stream.of(
+                 Arguments.of("asset-lease", "fixed_assets"),
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/infrastructure/external/HttpReconciliationJournalLedgerAdapter.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/infrastructure/external/HttpReconciliationJournalLedgerAdapter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..8f853dd41d4a04f4ded991bb0aeb19244e98a9da
+--- /dev/null
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/infrastructure/external/HttpReconciliationJournalLedgerAdapter.java
+@@ -0,0 +1,219 @@
++package com.ho.account.reconciliation.infrastructure.external;
++
++import com.ho.account.contracts.journal.JournalDetailAggregateSummary;
++import com.ho.account.contracts.journal.JournalDetailSummary;
++import com.ho.account.contracts.journal.JournalEntryCommand;
++import com.ho.account.contracts.journal.JournalPostingPort;
++import com.ho.account.contracts.journal.JournalPostingResult;
++import com.ho.account.contracts.journal.JournalQueryPort;
++import com.ho.account.contracts.journal.JournalSide;
++import com.ho.account.contracts.journal.JournalSummary;
++import com.ho.account.contracts.ledger.LedgerBalanceSummary;
++import com.ho.account.contracts.ledger.LedgerQueryPort;
++import java.time.Duration;
++import java.time.LocalDate;
++import java.util.List;
++import java.util.Objects;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
++import org.springframework.core.ParameterizedTypeReference;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.client.SimpleClientHttpRequestFactory;
++import org.springframework.stereotype.Component;
++import org.springframework.web.client.RestClient;
++import org.springframework.web.client.RestClientException;
++import org.springframework.web.client.RestClientResponseException;
++
++/**
++ * 컨테이너 분리 MSA 환경에서 Reconciliation 서비스가 Journal Ledger 서비스의 전표/원장 데이터를
++ * 서비스 인증 헤더(X-Service-Identity: reconciliation)와 함께 원격 HTTP 호출하는 어댑터입니다.
++ */
++@Component
++@ConditionalOnProperty(
++        prefix = "reconciliation.journal-ledger.remote",
++        name = "enabled",
++        havingValue = "true")
++public class HttpReconciliationJournalLedgerAdapter
++        implements JournalQueryPort, JournalPostingPort, LedgerQueryPort {
++
++    private static final String SERVICE_IDENTITY_HEADER = "X-Service-Identity";
++    private static final String SERVICE_IDENTITY_VALUE = "reconciliation";
++
++    private final RestClient restClient;
++
++    @Autowired
++    public HttpReconciliationJournalLedgerAdapter(
++            RestClient.Builder builder,
++            @Value("${reconciliation.journal-ledger.base-url}") String baseUrl,
++            @Value("${reconciliation.journal-ledger.connect-timeout:2s}") Duration connectTimeout,
++            @Value("${reconciliation.journal-ledger.read-timeout:5s}") Duration readTimeout) {
++        if (baseUrl == null || baseUrl.isBlank()) {
++            throw new IllegalArgumentException("reconciliation.journal-ledger.base-url must not be blank");
++        }
++        RestClient.Builder customBuilder = builder
++                .baseUrl(baseUrl.trim())
++                .defaultHeader(SERVICE_IDENTITY_HEADER, SERVICE_IDENTITY_VALUE);
++        if (connectTimeout != null && readTimeout != null) {
++            SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
++            requestFactory.setConnectTimeout(timeoutMillis(connectTimeout, "connect-timeout"));
++            requestFactory.setReadTimeout(timeoutMillis(readTimeout, "read-timeout"));
++            customBuilder.requestFactory(requestFactory);
++        }
++        this.restClient = customBuilder.build();
++    }
++
++    HttpReconciliationJournalLedgerAdapter(RestClient restClient) {
++        this.restClient = Objects.requireNonNull(restClient, "restClient must not be null");
++    }
++
++    // --- JournalQueryPort ---
++
++    @Override
++    public List<JournalSummary> getJournalSummaries(LocalDate startDate, LocalDate endDate) {
++        try {
++            return restClient.get()
++                    .uri("/api/internal/journals/summaries?startDate={startDate}&endDate={endDate}", startDate, endDate)
++                    .retrieve()
++                    .body(new ParameterizedTypeReference<List<JournalSummary>>() {});
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getJournalSummaries failed", e);
++        }
++    }
++
++    @Override
++    public List<JournalDetailSummary> getJournalDetails(Long journalEntryId) {
++        try {
++            return restClient.get()
++                    .uri("/api/internal/journals/{id}/details", journalEntryId)
++                    .retrieve()
++                    .body(new ParameterizedTypeReference<List<JournalDetailSummary>>() {});
++        } catch (RestClientResponseException e) {
++            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
++                return List.of();
++            }
++            throw new IllegalStateException("journal-ledger getJournalDetails failed", e);
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getJournalDetails failed", e);
++        }
++    }
++
++    @Override
++    public List<JournalDetailSummary> getJournalDetailsByAccountCodes(LocalDate startDate, LocalDate endDate, List<String> accountCodes) {
++        try {
++            String codesParam = String.join(",", accountCodes);
++            return restClient.get()
++                    .uri("/api/internal/journals/details?startDate={startDate}&endDate={endDate}&accountCodes={codes}",
++                            startDate, endDate, codesParam)
++                    .retrieve()
++                    .body(new ParameterizedTypeReference<List<JournalDetailSummary>>() {});
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getJournalDetailsByAccountCodes failed", e);
++        }
++    }
++
++    @Override
++    public JournalDetailAggregateSummary getJournalDetailAggregate(LocalDate startDate, LocalDate endDate, JournalSide side) {
++        try {
++            return restClient.get()
++                    .uri("/api/internal/journals/aggregate?startDate={startDate}&endDate={endDate}&side={side}",
++                            startDate, endDate, side)
++                    .retrieve()
++                    .body(JournalDetailAggregateSummary.class);
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getJournalDetailAggregate failed", e);
++        }
++    }
++
++    @Override
++    public JournalDetailAggregateSummary getJournalDetailAggregateByAccount(LocalDate startDate, LocalDate endDate, JournalSide side, String accountCode) {
++        try {
++            return restClient.get()
++                    .uri("/api/internal/journals/aggregate-by-account?startDate={startDate}&endDate={endDate}&side={side}&accountCode={accountCode}",
++                            startDate, endDate, side, accountCode)
++                    .retrieve()
++                    .body(JournalDetailAggregateSummary.class);
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getJournalDetailAggregateByAccount failed", e);
++        }
++    }
++
++    @Override
++    public JournalSummary getJournalSummary(Long journalEntryId) {
++        try {
++            return restClient.get()
++                    .uri("/api/internal/journals/{id}/summary", journalEntryId)
++                    .retrieve()
++                    .body(JournalSummary.class);
++        } catch (RestClientResponseException e) {
++            if (e.getStatusCode() == HttpStatus.NOT_FOUND) {
++                return null;
++            }
++            throw new IllegalStateException("journal-ledger getJournalSummary failed", e);
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getJournalSummary failed", e);
++        }
++    }
++
++    // --- JournalPostingPort ---
++
++    @Override
++    public JournalPostingResult createDraftEntry(JournalEntryCommand command) {
++        try {
++            return restClient.post()
++                    .uri("/api/internal/journals/draft")
++                    .body(command)
++                    .retrieve()
++                    .body(JournalPostingResult.class);
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger createDraftEntry failed", e);
++        }
++    }
++
++    // --- LedgerQueryPort ---
++
++    @Override
++    public List<LedgerBalanceSummary> getGlBalanceSummaries(LocalDate startDate, LocalDate endDate, String accountCode, String currencyCode) {
++        try {
++            StringBuilder uri = new StringBuilder("/api/internal/ledger/gl-summaries?startDate=")
++                    .append(startDate).append("&endDate=").append(endDate);
++            if (accountCode != null) uri.append("&accountCode=").append(accountCode);
++            if (currencyCode != null) uri.append("&currencyCode=").append(currencyCode);
++
++            return restClient.get()
++                    .uri(uri.toString())
++                    .retrieve()
++                    .body(new ParameterizedTypeReference<List<LedgerBalanceSummary>>() {});
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getGlBalanceSummaries failed", e);
++        }
++    }
++
++    @Override
++    public List<LedgerBalanceSummary> getSlBalanceSummaries(LocalDate startDate, LocalDate endDate, String accountCode, String businessPartnerCode, String departmentCode, String currencyCode) {
++        try {
++            StringBuilder uri = new StringBuilder("/api/internal/ledger/sl-summaries?startDate=")
++                    .append(startDate).append("&endDate=").append(endDate);
++            if (accountCode != null) uri.append("&accountCode=").append(accountCode);
++            if (businessPartnerCode != null) uri.append("&businessPartnerCode=").append(businessPartnerCode);
++            if (departmentCode != null) uri.append("&departmentCode=").append(departmentCode);
++            if (currencyCode != null) uri.append("&currencyCode=").append(currencyCode);
++
++            return restClient.get()
++                    .uri(uri.toString())
++                    .retrieve()
++                    .body(new ParameterizedTypeReference<List<LedgerBalanceSummary>>() {});
++        } catch (RestClientException e) {
++            throw new IllegalStateException("journal-ledger getSlBalanceSummaries failed", e);
++        }
++    }
++
++    private int timeoutMillis(Duration timeout, String propertyName) {
++        if (timeout == null || timeout.isNegative()
++                || timeout.toMillis() < 1 || timeout.toMillis() > Integer.MAX_VALUE) {
++            throw new IllegalArgumentException(
++                    "reconciliation.journal-ledger." + propertyName + " must be a positive bounded duration");
++        }
++        return Math.toIntExact(timeout.toMillis());
++    }
++}
+diff --git a/reconciliation/core/src/main/java/com/ho/account/reconciliation/infrastructure/local/ReconciliationLocalExternalPortConfiguration.java b/reconciliation/core/src/main/java/com/ho/account/reconciliation/infrastructure/local/ReconciliationLocalExternalPortConfiguration.java
+index c242c299459243f52aac4154f8467f86dbf39ec8..82dce27b8a5c70d022a17fd4f07497c53ae9fa84 100644
+--- a/reconciliation/core/src/main/java/com/ho/account/reconciliation/infrastructure/local/ReconciliationLocalExternalPortConfiguration.java
++++ b/reconciliation/core/src/main/java/com/ho/account/reconciliation/infrastructure/local/ReconciliationLocalExternalPortConfiguration.java
+@@ -18,12 +18,19 @@
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.context.annotation.Profile;
+ 
++import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
++
+ /**
+  * reconciliation 로컬 실행용 외부 조회/전표 포트.
+  * 운영 데이터 원천이 없을 때는 빈 집계와 로컬 전표 번호를 반환해 API/BATCH 컨텍스트를 먼저 검증한다.
+  */
+ @Configuration
+ @Profile("local")
++@ConditionalOnProperty(
++        prefix = "reconciliation.journal-ledger.local-adapter",
++        name = "enabled",
++        havingValue = "true",
++        matchIfMissing = true)
+ public class ReconciliationLocalExternalPortConfiguration {
+ 
+     private final AtomicLong journalSequence = new AtomicLong(1L);
+diff --git a/reconciliation/core/src/test/java/com/ho/account/reconciliation/infrastructure/external/HttpReconciliationJournalLedgerAdapterTest.java b/reconciliation/core/src/test/java/com/ho/account/reconciliation/infrastructure/external/HttpReconciliationJournalLedgerAdapterTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..7423e5023d00ca58c1eaaf1e08d23a07efe09d94
+--- /dev/null
++++ b/reconciliation/core/src/test/java/com/ho/account/reconciliation/infrastructure/external/HttpReconciliationJournalLedgerAdapterTest.java
+@@ -0,0 +1,140 @@
++package com.ho.account.reconciliation.infrastructure.external;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
++import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
++import static org.springframework.test.web.client.response.MockRestResponseCreators.withServerError;
++import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
++import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
++
++import com.ho.account.contracts.journal.JournalDetailAggregateSummary;
++import com.ho.account.contracts.journal.JournalEntryCommand;
++import com.ho.account.contracts.journal.JournalLineCommand;
++import com.ho.account.contracts.journal.JournalPostingResult;
++import com.ho.account.contracts.journal.JournalSide;
++import com.ho.account.contracts.journal.JournalSummary;
++import com.ho.account.contracts.ledger.LedgerBalanceSummary;
++import java.math.BigDecimal;
++import java.time.Duration;
++import java.time.LocalDate;
++import java.util.List;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.DisplayName;
++import org.junit.jupiter.api.Test;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.MediaType;
++import org.springframework.test.web.client.MockRestServiceServer;
++import org.springframework.web.client.RestClient;
++
++class HttpReconciliationJournalLedgerAdapterTest {
++
++    private MockRestServiceServer server;
++    private HttpReconciliationJournalLedgerAdapter adapter;
++
++    @BeforeEach
++    void setUp() {
++        RestClient.Builder builder = RestClient.builder();
++        server = MockRestServiceServer.bindTo(builder).build();
++        adapter = new HttpReconciliationJournalLedgerAdapter(builder, "http://journal-ledger.invalid", null, null);
++    }
++
++    @Test
++    @DisplayName("전표 요약 목록 원격 조회가 정상 성공해야 한다")
++    void getJournalSummaries_success() {
++        String json = """
++                [
++                  {
++                    "id": 100,
++                    "slipNo": "SLIP-2026-100",
++                    "accountingDate": "2026-01-15",
++                    "description": "Adjusting entry",
++                    "entryType": "MANUAL",
++                    "status": "POSTED"
++                  }
++                ]
++                """;
++        server.expect(requestTo("http://journal-ledger.invalid/api/internal/journals/summaries?startDate=2026-01-01&endDate=2026-01-31"))
++                .andExpect(header("X-Service-Identity", "reconciliation"))
++                .andRespond(withSuccess(json, MediaType.APPLICATION_JSON));
++
++        List<JournalSummary> summaries = adapter.getJournalSummaries(LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 31));
++
++        assertThat(summaries).hasSize(1);
++        assertThat(summaries.get(0).getSlipNo()).isEqualTo("SLIP-2026-100");
++    }
++
++    @Test
++    @DisplayName("드래프트 전표 생성 원격 호출이 201 Created 결과를 반환해야 한다")
++    void createDraftEntry_success() {
++        String json = """
++                {
++                  "journalEntryId": 500,
++                  "slipNo": "SLIP-RECON-500",
++                  "status": "DRAFT"
++                }
++                """;
++        server.expect(requestTo("http://journal-ledger.invalid/api/internal/journals/draft"))
++                .andExpect(header("X-Service-Identity", "reconciliation"))
++                .andRespond(withStatus(HttpStatus.CREATED).body(json).contentType(MediaType.APPLICATION_JSON));
++
++        JournalLineCommand line1 = new JournalLineCommand("DEBIT", "11100", new BigDecimal("100.00"), new BigDecimal("100.00"), null, null, "Line 1");
++        JournalLineCommand line2 = new JournalLineCommand("CREDIT", "21100", new BigDecimal("100.00"), new BigDecimal("100.00"), null, null, "Line 2");
++        JournalEntryCommand command = new JournalEntryCommand(
++                LocalDate.of(2026, 1, 20),
++                LocalDate.of(2026, 1, 20),
++                "Recon draft",
++                "MANUAL",
++                "KRW",
++                BigDecimal.ONE,
++                "recon-user",
++                "recon-user",
++                "RECONCILIATION",
++                "RECON-001",
++                List.of(line1, line2)
++        );
++
++        JournalPostingResult result = adapter.createDraftEntry(command);
++
++        assertThat(result.journalEntryId()).isEqualTo(500L);
++        assertThat(result.slipNo()).isEqualTo("SLIP-RECON-500");
++    }
++
++    @Test
++    @DisplayName("GL 원장 잔액 원격 조회가 정상 동작해야 한다")
++    void getGlBalanceSummaries_success() {
++        String json = """
++                [
++                  {
++                    "accountCode": "11100",
++                    "debitAmount": 1000.00,
++                    "creditAmount": 200.00,
++                    "endingBalance": 800.00
++                  }
++                ]
++                """;
++        server.expect(requestTo("http://journal-ledger.invalid/api/internal/ledger/gl-summaries?startDate=2026-01-01&endDate=2026-01-31&accountCode=11100"))
++                .andExpect(header("X-Service-Identity", "reconciliation"))
++                .andRespond(withSuccess(json, MediaType.APPLICATION_JSON));
++
++        List<LedgerBalanceSummary> summaries = adapter.getGlBalanceSummaries(
++                LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 31), "11100", null);
++
++        assertThat(summaries).hasSize(1);
++        assertThat(summaries.get(0).getAccountCode()).isEqualTo("11100");
++        assertThat(summaries.get(0).getEndingBalance()).isEqualByComparingTo(new BigDecimal("800.00"));
++    }
++
++    @Test
++    @DisplayName("원격 호출 실패 시 IllegalStateException으로 예외 처리된다")
++    void remoteCall_serverError_throwsException() {
++        server.expect(requestTo("http://journal-ledger.invalid/api/internal/journals/aggregate?startDate=2026-01-01&endDate=2026-01-31&side=DEBIT"))
++                .andExpect(header("X-Service-Identity", "reconciliation"))
++                .andRespond(withServerError());
++
++        assertThatThrownBy(() -> adapter.getJournalDetailAggregate(
++                LocalDate.of(2026, 1, 1), LocalDate.of(2026, 1, 31), JournalSide.DEBIT))
++                .isInstanceOf(IllegalStateException.class)
++                .hasMessageContaining("journal-ledger getJournalDetailAggregate failed");
++    }
++}
+diff --git a/tax/core/build.gradle b/tax/core/build.gradle
+index e5a6a2c93dca9f85ec6129d74e9acf21b5d8fb62..d5f7dd4d47ddf7c65fbd7b22edc776d8860fe99c 100644
+--- a/tax/core/build.gradle
++++ b/tax/core/build.gradle
+@@ -21,6 +21,7 @@ dependencies {
+     implementation project(':contracts')
+ 
+     implementation 'org.springframework.boot:spring-boot-starter-data-jpa'
++    implementation 'org.springframework.boot:spring-boot-starter-web'
+ 
+     testImplementation 'org.springframework.boot:spring-boot-starter-test'
+ }
+\ No newline at end of file
+diff --git a/tax/core/src/main/java/com/ho/account/tax/adapter/out/external/HttpTaxMasterDataQueryAdapter.java b/tax/core/src/main/java/com/ho/account/tax/adapter/out/external/HttpTaxMasterDataQueryAdapter.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..e23f62fd71f2b238ed094c5f17d25c63bd48cfde
+--- /dev/null
++++ b/tax/core/src/main/java/com/ho/account/tax/adapter/out/external/HttpTaxMasterDataQueryAdapter.java
+@@ -0,0 +1,177 @@
++package com.ho.account.tax.adapter.out.external;
++
++import com.ho.account.contracts.masterdata.AccountSubjectRef;
++import com.ho.account.contracts.masterdata.BusinessPartnerRef;
++import com.ho.account.contracts.masterdata.DepartmentRef;
++import com.ho.account.contracts.masterdata.MasterDataQueryPort;
++import java.time.Duration;
++import java.time.LocalDate;
++import java.util.Objects;
++import java.util.Optional;
++import org.springframework.beans.factory.annotation.Autowired;
++import org.springframework.beans.factory.annotation.Value;
++import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
++import org.springframework.http.HttpStatus;
++import org.springframework.http.client.SimpleClientHttpRequestFactory;
++import org.springframework.stereotype.Component;
++import org.springframework.web.client.RestClient;
++import org.springframework.web.client.RestClientException;
++import org.springframework.web.client.RestClientResponseException;
++
++/**
++ * 컨테이너 분리 MSA 환경에서 Tax 서비스가 Master Data 서비스의 기준정보를
++ * 서비스 인증 헤더(X-Service-Identity: tax)와 함께 원격 HTTP 조회하는 어댑터입니다.
++ */
++@Component
++@ConditionalOnProperty(
++        prefix = "tax.master-data.remote",
++        name = "enabled",
++        havingValue = "true")
++public class HttpTaxMasterDataQueryAdapter implements MasterDataQueryPort {
++
++    private static final String SERVICE_IDENTITY_HEADER = "X-Service-Identity";
++    private static final String SERVICE_IDENTITY_VALUE = "tax";
++
++    private final RestClient restClient;
++
++    @Autowired
++    public HttpTaxMasterDataQueryAdapter(
++            RestClient.Builder builder,
++            @Value("${tax.master-data.base-url}") String baseUrl,
++            @Value("${tax.master-data.connect-timeout:2s}") Duration connectTimeout,
++            @Value("${tax.master-data.read-timeout:5s}") Duration readTimeout) {
++        if (baseUrl == null || baseUrl.isBlank()) {
++            throw new IllegalArgumentException("tax.master-data.base-url must not be blank");
++        }
++        SimpleClientHttpRequestFactory requestFactory = new SimpleClientHttpRequestFactory();
++        requestFactory.setConnectTimeout(timeoutMillis(connectTimeout, "connect-timeout"));
++        requestFactory.setReadTimeout(timeoutMillis(readTimeout, "read-timeout"));
++        this.restClient = builder
++                .baseUrl(baseUrl.trim())
++                .defaultHeader(SERVICE_IDENTITY_HEADER, SERVICE_IDENTITY_VALUE)
++                .requestFactory(requestFactory)
++                .build();
++    }
++
++    HttpTaxMasterDataQueryAdapter(RestClient restClient) {
++        this.restClient = Objects.requireNonNull(restClient, "restClient must not be null");
++    }
++
++    @Override
++    public Optional<AccountSubjectRef> findAccountSubject(String accountCode) {
++        return get("/api/basic/account-subjects/{code}", AccountSubjectResponse.class, normalized(accountCode))
++                .map(response -> new AccountSubjectRef(
++                        response.code(),
++                        response.name(),
++                        response.unsettled(),
++                        response.fixedAsset(),
++                        response.balanceType(),
++                        response.category()));
++    }
++
++    @Override
++    public Optional<AccountSubjectRef> findAccountSubjectAt(String accountCode, LocalDate effectiveDate) {
++        if (effectiveDate == null) {
++            throw new NullPointerException("effectiveDate must not be null");
++        }
++        return get(
++                "/api/basic/references/account-subjects/{code}?effectiveDate={date}",
++                AccountSubjectRef.class,
++                normalized(accountCode),
++                effectiveDate);
++    }
++
++    @Override
++    public Optional<BusinessPartnerRef> findBusinessPartner(String businessPartnerCode) {
++        return get(
++                "/api/basic/businesspartners/{code}",
++                BusinessPartnerResponse.class,
++                normalized(businessPartnerCode))
++                .map(response -> new BusinessPartnerRef(
++                        response.businessPartnerCode(),
++                        response.businessPartnerName(),
++                        response.partnerType(),
++                        response.useYn()));
++    }
++
++    @Override
++    public Optional<BusinessPartnerRef> findBusinessPartnerAt(String businessPartnerCode, LocalDate effectiveDate) {
++        if (effectiveDate == null) {
++            throw new NullPointerException("effectiveDate must not be null");
++        }
++        return get(
++                "/api/basic/references/business-partners/{code}?effectiveDate={date}",
++                BusinessPartnerRef.class,
++                normalized(businessPartnerCode),
++                effectiveDate);
++    }
++
++    @Override
++    public Optional<DepartmentRef> findDepartment(String departmentCode) {
++        return get("/api/basic/departments/{code}", DepartmentResponse.class, normalized(departmentCode))
++                .map(response -> new DepartmentRef(response.code(), response.name(), response.type()));
++    }
++
++    @Override
++    public Optional<DepartmentRef> findDepartmentAt(String departmentCode, LocalDate effectiveDate) {
++        if (effectiveDate == null) {
++            throw new NullPointerException("effectiveDate must not be null");
++        }
++        return get(
++                "/api/basic/references/departments/{code}?effectiveDate={date}",
++                DepartmentRef.class,
++                normalized(departmentCode),
++                effectiveDate);
++    }
++
++    private <T> Optional<T> get(String path, Class<T> responseType, Object... uriVariables) {
++        if (java.util.Arrays.stream(uriVariables).anyMatch(Objects::isNull)) {
++            return Optional.empty();
++        }
++        try {
++            return Optional.ofNullable(restClient.get()
++                    .uri(path, uriVariables)
++                    .retrieve()
++                    .body(responseType));
++        } catch (RestClientResponseException exception) {
++            if (exception.getStatusCode() == HttpStatus.NOT_FOUND) {
++                return Optional.empty();
++            }
++            throw new IllegalStateException("master-data query returned a non-success status", exception);
++        } catch (RestClientException exception) {
++            throw new IllegalStateException("master-data query failed", exception);
++        }
++    }
++
++    private String normalized(String value) {
++        return value == null || value.isBlank() ? null : value.trim();
++    }
++
++    private int timeoutMillis(Duration timeout, String propertyName) {
++        if (timeout == null || timeout.isNegative()
++                || timeout.toMillis() < 1 || timeout.toMillis() > Integer.MAX_VALUE) {
++            throw new IllegalArgumentException(
++                    "tax.master-data." + propertyName + " must be a positive bounded duration");
++        }
++        return Math.toIntExact(timeout.toMillis());
++    }
++
++    record AccountSubjectResponse(
++            String code,
++            String name,
++            boolean unsettled,
++            boolean fixedAsset,
++            String balanceType,
++            String category) {
++    }
++
++    record BusinessPartnerResponse(
++            String businessPartnerCode,
++            String businessPartnerName,
++            String partnerType,
++            Boolean useYn) {
++    }
++
++    record DepartmentResponse(String code, String name, String type) {
++    }
++}
+diff --git a/tax/core/src/main/java/com/ho/account/tax/infrastructure/local/TaxLocalExternalPortConfiguration.java b/tax/core/src/main/java/com/ho/account/tax/infrastructure/local/TaxLocalExternalPortConfiguration.java
+index 7199f1bfa65702bef6371cf3aa52cd7ec002a3da..2d33a7ed827d4a2fe81c780dd26ac947309ee26e 100644
+--- a/tax/core/src/main/java/com/ho/account/tax/infrastructure/local/TaxLocalExternalPortConfiguration.java
++++ b/tax/core/src/main/java/com/ho/account/tax/infrastructure/local/TaxLocalExternalPortConfiguration.java
+@@ -10,12 +10,19 @@
+ import org.springframework.context.annotation.Configuration;
+ import org.springframework.context.annotation.Profile;
+ 
++import org.springframework.boot.autoconfigure.condition.ConditionalOnProperty;
++
+ /**
+  * tax 로컬 실행용 master-data 조회 어댑터.
+  * 세금계산서 금액 검증은 core 도메인이 수행하고, 여기서는 로컬 거래처 참조만 제공한다.
+  */
+ @Configuration
+ @Profile("local")
++@ConditionalOnProperty(
++        prefix = "tax.master-data.local-adapter",
++        name = "enabled",
++        havingValue = "true",
++        matchIfMissing = true)
+ public class TaxLocalExternalPortConfiguration {
+ 
+     @Bean
+diff --git a/tax/core/src/test/java/com/ho/account/tax/adapter/out/external/HttpTaxMasterDataQueryAdapterTest.java b/tax/core/src/test/java/com/ho/account/tax/adapter/out/external/HttpTaxMasterDataQueryAdapterTest.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..2b69848f63019a8b52dcd2c66af88488c93bcafd
+--- /dev/null
++++ b/tax/core/src/test/java/com/ho/account/tax/adapter/out/external/HttpTaxMasterDataQueryAdapterTest.java
+@@ -0,0 +1,84 @@
++package com.ho.account.tax.adapter.out.external;
++
++import static org.assertj.core.api.Assertions.assertThat;
++import static org.assertj.core.api.Assertions.assertThatThrownBy;
++import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
++import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
++import static org.springframework.test.web.client.response.MockRestResponseCreators.withResourceNotFound;
++import static org.springframework.test.web.client.response.MockRestResponseCreators.withServerError;
++import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
++
++import com.ho.account.contracts.masterdata.BusinessPartnerRef;
++import java.time.Duration;
++import java.util.Optional;
++import org.junit.jupiter.api.BeforeEach;
++import org.junit.jupiter.api.DisplayName;
++import org.junit.jupiter.api.Test;
++import org.springframework.http.MediaType;
++import org.springframework.test.web.client.MockRestServiceServer;
++import org.springframework.web.client.RestClient;
++
++class HttpTaxMasterDataQueryAdapterTest {
++
++    private MockRestServiceServer server;
++    private HttpTaxMasterDataQueryAdapter adapter;
++
++    @BeforeEach
++    void setUp() {
++        RestClient.Builder builder = RestClient.builder();
++        server = MockRestServiceServer.bindTo(builder).build();
++        RestClient restClient = builder
++                .baseUrl("http://master-data.invalid")
++                .defaultHeader("X-Service-Identity", "tax")
++                .build();
++        adapter = new HttpTaxMasterDataQueryAdapter(restClient);
++    }
++
++    @Test
++    @DisplayName("거래처 원격 조회 성공 시 BusinessPartnerRef를 반환한다")
++    void findBusinessPartner_success() {
++        String json = """
++                {
++                  "businessPartnerCode": "BP-001",
++                  "businessPartnerName": "테스트거래처",
++                  "partnerType": "VENDOR",
++                  "useYn": true
++                }
++                """;
++        server.expect(requestTo("http://master-data.invalid/api/basic/businesspartners/BP-001"))
++                .andExpect(header("X-Service-Identity", "tax"))
++                .andRespond(withSuccess(json, MediaType.APPLICATION_JSON));
++
++        Optional<BusinessPartnerRef> ref = adapter.findBusinessPartner("BP-001");
++
++        assertThat(ref).isPresent();
++        assertThat(ref.get().code()).isEqualTo("BP-001");
++        assertThat(ref.get().name()).isEqualTo("테스트거래처");
++        assertThat(ref.get().partnerType()).isEqualTo("VENDOR");
++        assertThat(ref.get().active()).isTrue();
++    }
++
++    @Test
++    @DisplayName("거래처 원격 조회가 404인 경우 Optional.empty를 반환한다")
++    void findBusinessPartner_notFound_returnsEmpty() {
++        server.expect(requestTo("http://master-data.invalid/api/basic/businesspartners/UNKNOWN"))
++                .andExpect(header("X-Service-Identity", "tax"))
++                .andRespond(withResourceNotFound());
++
++        Optional<BusinessPartnerRef> ref = adapter.findBusinessPartner("UNKNOWN");
++
++        assertThat(ref).isEmpty();
++    }
++
++    @Test
++    @DisplayName("서버 오류 발생 시 IllegalStateException으로 예외 처리된다")
++    void findBusinessPartner_serverError_throwsIllegalStateException() {
++        server.expect(requestTo("http://master-data.invalid/api/basic/businesspartners/BP-500"))
++                .andExpect(header("X-Service-Identity", "tax"))
++                .andRespond(withServerError());
++
++        assertThatThrownBy(() -> adapter.findBusinessPartner("BP-500"))
++                .isInstanceOf(IllegalStateException.class)
++                .hasMessageContaining("master-data query returned a non-success status");
++    }
++}

@@ -1,0 +1,375 @@
+diff --git a/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java b/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
+index 7ec3488f79b6d0efab49f7e2d743f6b80097bdfa..4310a54c9096d0fe99b0a79bff7687b239126bc7 100644
+--- a/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
++++ b/auth/api/src/test/java/com/ho/account/auth/api/AuthApiRuntimePolicyTest.java
+@@ -162,6 +162,78 @@ void devAndProdProfilesSucceedWithInjectedCredentials() {
+         }
+     }
+ 
++    @Test
++    @DisplayName("Configured user 비밀번호가 {bcrypt} 형식인 경우 정상 기동한다")
++    void configuredUserPasswordSucceedsWithBcryptPrefix() {
++        String jwtSecret = ephemeralValue();
++        String internalToken = ephemeralValue();
++        String dynamicHash = "{bcrypt}" + new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder().encode(ephemeralValue());
++
++        Map<String, Object> overrides = new LinkedHashMap<>();
++        overrides.put("spring.profiles.active", "local");
++        overrides.put("auth.jwt.secret", jwtSecret);
++        overrides.put("auth.internal-api.token", internalToken);
++        overrides.put("auth.users[0].username", "testuser");
++        overrides.put("auth.users[0].password", dynamicHash);
++
++        StandardEnvironment environment = new StandardEnvironment();
++        environment.getPropertySources().addFirst(new MapPropertySource("userOverrides", overrides));
++
++        try (ConfigurableApplicationContext context = new SpringApplicationBuilder(AuthConfiguration.class)
++                .environment(environment)
++                .web(WebApplicationType.NONE)
++                .registerShutdownHook(false)
++                .properties(
++                        "spring.config.location="
++                                + repositoryRoot().resolve("auth/api/src/main/resources/").toUri(),
++                        "spring.main.banner-mode=off")
++                .run()) {
++            AuthModuleProperties properties = context.getBean(AuthModuleProperties.class);
++            assertThat(properties.getUsers()).hasSize(1);
++            assertThat(properties.getUsers().get(0).getPassword()).isEqualTo(dynamicHash);
++        }
++    }
++
++    @Test
++    @DisplayName("Configured user 비밀번호가 raw 평문, {noop}, {unknown}, 빈 prefix, 빈 payload인 경우 Fail-Closed 예외가 발생한다")
++    void configuredUserPasswordFailsClosedOnInvalidPrefixOrPayload() {
++        String jwtSecret = ephemeralValue();
++        String internalToken = ephemeralValue();
++
++        String[] invalidPasswords = new String[] {
++                "raw_unencoded_plaintext_password",
++                "{noop}plaintext_not_allowed",
++                "{unknown}unsupported_algorithm",
++                "{}",
++                "{ }",
++                "{bcrypt}",
++                "{bcrypt}   "
++        };
++
++        for (String invalidPassword : invalidPasswords) {
++            Map<String, Object> overrides = new LinkedHashMap<>();
++            overrides.put("spring.profiles.active", "local");
++            overrides.put("auth.jwt.secret", jwtSecret);
++            overrides.put("auth.internal-api.token", internalToken);
++            overrides.put("auth.users[0].username", "testuser");
++            overrides.put("auth.users[0].password", invalidPassword);
++
++            StandardEnvironment environment = new StandardEnvironment();
++            environment.getPropertySources().addFirst(new MapPropertySource("invalidUserOverrides", overrides));
++
++            assertThatThrownBy(() -> new SpringApplicationBuilder(AuthConfiguration.class)
++                    .environment(environment)
++                    .web(WebApplicationType.NONE)
++                    .registerShutdownHook(false)
++                    .properties(
++                            "spring.config.location="
++                                    + repositoryRoot().resolve("auth/api/src/main/resources/").toUri(),
++                            "spring.main.banner-mode=off")
++                    .run())
++                    .hasRootCauseInstanceOf(IllegalStateException.class);
++        }
++    }
++
+     @Test
+     @DisplayName("Auth API 모듈만이 실행 가능한 Boot JAR 애플리케이션이다")
+     void onlyAuthApiIsExecutableApplication() throws Exception {
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
+index 4bab83f3e9623fea64816f1e54b10a0214d0b36f..aa8b48c21bf1403d67182dd77dadeb93c0626a11 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/config/AuthModuleProperties.java
+@@ -45,6 +45,14 @@ public void validateFailClosedPolicy() {
+             throw new IllegalStateException(
+                     "Fail-Closed Security Violation: 'auth.internal-api.token' must be provided via AUTH_INTERNAL_API_TOKEN environment variable.");
+         }
++        if (users != null) {
++            for (int i = 0; i < users.size(); i++) {
++                User user = users.get(i);
++                String userContext = "Fail-Closed Security Violation: 'auth.users[" + i + "]' (" + user.getUsername() + ")";
++                com.ho.account.auth.core.infrastructure.security.PasswordEncoderPolicy.requireValidEncodedPassword(
++                        user.getPassword(), userContext);
++            }
++        }
+     }
+ 
+     public Jwt getJwt() {
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserJpaEntity.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserJpaEntity.java
+index 47416dc4fdd8494a936f914ba21b3df2b51c2804..e085185b2a8d14bb93789cd7498eebdd1fd3d1fe 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserJpaEntity.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/persistence/AuthUserJpaEntity.java
+@@ -60,7 +60,8 @@ protected AuthUserJpaEntity() {
+             boolean locked,
+             long roleVersion) {
+         this.username = requireText(username, "username is required.");
+-        this.storedPassword = requireText(storedPassword, "storedPassword is required.");
++        this.storedPassword = com.ho.account.auth.core.infrastructure.security.PasswordEncoderPolicy.requireValidEncodedPassword(
++                storedPassword, "AuthUserJpaEntity username '" + username + "'");
+         this.departmentCode = normalize(departmentCode);
+         this.active = active;
+         this.locked = locked;
+@@ -70,9 +71,11 @@ protected AuthUserJpaEntity() {
+     }
+ 
+     static AuthUserJpaEntity fromConfiguredUser(AuthModuleProperties.User user) {
++        String validatedPassword = com.ho.account.auth.core.infrastructure.security.PasswordEncoderPolicy.requireValidEncodedPassword(
++                user.getPassword(), "User entity for '" + user.getUsername() + "'");
+         AuthUserJpaEntity entity = new AuthUserJpaEntity(
+                 user.getUsername(),
+-                user.getPassword(),
++                validatedPassword,
+                 user.getDepartmentCode(),
+                 user.isActive(),
+                 user.isLocked(),
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/DelegatingPasswordVerifier.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/DelegatingPasswordVerifier.java
+index f88b73813c74f434dfcc1bc40e7f6e999abca935..0711b3e33d5c08783d40759853a88a74d4392841 100644
+--- a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/DelegatingPasswordVerifier.java
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/DelegatingPasswordVerifier.java
+@@ -1,33 +1,23 @@
+ package com.ho.account.auth.core.infrastructure.security;
+ 
+ import com.ho.account.auth.core.application.port.out.PasswordVerifierPort;
+-import java.util.Objects;
+-import org.springframework.security.crypto.factory.PasswordEncoderFactories;
+-import org.springframework.security.crypto.password.PasswordEncoder;
+ import org.springframework.stereotype.Component;
+ 
+ @Component
+ public class DelegatingPasswordVerifier implements PasswordVerifierPort {
+ 
+-    private final PasswordEncoder passwordEncoder = PasswordEncoderFactories.createDelegatingPasswordEncoder();
+-
+     @Override
+     public boolean matches(String rawPassword, String storedPassword) {
+         if (rawPassword == null || storedPassword == null) {
+             return false;
+         }
+ 
+-        if (storedPassword.startsWith("{")) {
+-            try {
+-                return passwordEncoder.matches(rawPassword, storedPassword);
+-            } catch (IllegalArgumentException ex) {
+-                return false;
+-            }
++        try {
++            PasswordEncoderPolicy.requireValidEncodedPassword(storedPassword, "Password verification");
++            return PasswordEncoderPolicy.getDelegatingPasswordEncoder().matches(rawPassword, storedPassword);
++        } catch (Exception ex) {
++            return false;
+         }
+-
+-        // 레거시 평문 비밀번호 허용 코드를 제거하고 보안을 강화합니다.
+-        // 모든 비밀번호는 Spring Security의 포맷팅(예: {bcrypt})을 준수해야 합니다.
+-        return false;
+     }
+ }
+ 
+diff --git a/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/PasswordEncoderPolicy.java b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/PasswordEncoderPolicy.java
+new file mode 100644
+index 0000000000000000000000000000000000000000..3c93e8d3b7abbcb6396c8d127986f98d36d04300
+--- /dev/null
++++ b/auth/core/src/main/java/com/ho/account/auth/core/infrastructure/security/PasswordEncoderPolicy.java
+@@ -0,0 +1,74 @@
++package com.ho.account.auth.core.infrastructure.security;
++
++import java.util.Set;
++import org.springframework.security.crypto.factory.PasswordEncoderFactories;
++import org.springframework.security.crypto.password.PasswordEncoder;
++
++/**
++ * ==============================================================================
++ * Password Encoder Policy (비밀번호 인코딩 단일 계약 정책)
++ * ==============================================================================
++ * [Architecture & Fail-Closed Security Policy]
++ * 1. 단일 인코딩 정책 정의 (Single Encoding Policy):
++ *    - 지원되는 Password Encoder ID: "bcrypt"
++ *    - {noop} 등 평문(Plaintext) 인코더는 fail-closed 보안 원칙에 따라 startup 및 entity 저장 시점에 절대 허용하지 않습니다.
++ *
++ * 2. 계약 형식 (Contract Format):
++ *    - '{id}encodedPayload' 형태를 엄격히 강제합니다.
++ *    - raw 문자열 (접두사 없음), malformed prefix ({}, { }), unknown id ({unknown}),
++ *      빈 payload ({bcrypt})는 bootstrap 및 Entity 영속화 전에 즉시 거부(Fail-Closed)됩니다.
++ * ==============================================================================
++ */
++public final class PasswordEncoderPolicy {
++
++    public static final String DEFAULT_ENCODER_ID = "bcrypt";
++    public static final Set<String> SUPPORTED_ENCODER_IDS = Set.of(DEFAULT_ENCODER_ID);
++
++    private static final PasswordEncoder DELEGATING_PASSWORD_ENCODER = PasswordEncoderFactories.createDelegatingPasswordEncoder();
++
++    private PasswordEncoderPolicy() {
++    }
++
++    public static PasswordEncoder getDelegatingPasswordEncoder() {
++        return DELEGATING_PASSWORD_ENCODER;
++    }
++
++    /**
++     * 비밀번호 문자열이 유효한 인코딩 계약을 준수하는지 검증하고, 유효한 경우 trim된 문자열을 반환합니다.
++     *
++     * @param password 검증할 비밀번호 문자열
++     * @param context 예외 메시지에 표기할 컨텍스트 설명
++     * @return 유효성이 검증된 비밀번호 문자열
++     * @throws IllegalStateException 계약 위반 시 Fail-Closed 예외 발생
++     */
++    public static String requireValidEncodedPassword(String password, String context) {
++        if (password == null || password.isBlank()) {
++            throw new IllegalStateException(context + ": password must not be null or blank.");
++        }
++        String trimmed = password.trim();
++        if (!trimmed.startsWith("{")) {
++            throw new IllegalStateException(
++                    context + ": raw plaintext password is strictly prohibited under fail-closed security policy. Must use format '{<encoder_id>}<encoded_payload>' (e.g. {bcrypt}...).");
++        }
++        int closeBraceIndex = trimmed.indexOf('}');
++        if (closeBraceIndex <= 1) {
++            throw new IllegalStateException(
++                    context + ": malformed password encoder prefix. Must use format '{<encoder_id>}<encoded_payload>'.");
++        }
++        String encoderId = trimmed.substring(1, closeBraceIndex).trim();
++        if (encoderId.equalsIgnoreCase("noop")) {
++            throw new IllegalStateException(
++                    context + ": '{noop}' plaintext password encoding is strictly prohibited under fail-closed security policy.");
++        }
++        if (!SUPPORTED_ENCODER_IDS.contains(encoderId)) {
++            throw new IllegalStateException(
++                    context + ": unsupported password encoder id '" + encoderId + "'. Supported encoder ids: " + SUPPORTED_ENCODER_IDS);
++        }
++        String payload = trimmed.substring(closeBraceIndex + 1);
++        if (payload.isBlank()) {
++            throw new IllegalStateException(
++                    context + ": password payload after '{" + encoderId + "}' must not be blank.");
++        }
++        return trimmed;
++    }
++}
+\ No newline at end of file
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java b/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java
+index bbb4a2fbaab46442792d7fe1a00a2de7ecae2015..98f25b9cc6d4bbbcd016294869bd03d87bdca5fb 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthServiceTest.java
+@@ -38,9 +38,10 @@ void returnsCoreAuthenticationResultUsingOneRoleSnapshot() {
+                 "ROLE_ADMIN", "FIN", AUTHENTICATED_AT.minusSeconds(1), AUTHENTICATED_AT.plusSeconds(1), true);
+         RoleAssignment future = new RoleAssignment(
+                 "ROLE_FUTURE", "FIN", AUTHENTICATED_AT.plusSeconds(1), null, true);
++        String encodedPassword = "{bcrypt}" + new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder().encode("1234");
+         AuthUserQueryPort userQueryPort = users(Map.of(
+                 "admin", new AuthUser(
+-                        "admin", "{noop}1234", "FIN", true, false, List.of(effective, future), 3L)));
++                        "admin", encodedPassword, "FIN", true, false, List.of(effective, future), 3L)));
+         AtomicReference<TokenIssuerPort.TokenSubject> issuedSubject = new AtomicReference<>();
+         AtomicReference<Instant> issuedAt = new AtomicReference<>();
+         TokenIssuerPort tokenIssuerPort = (subject, instant) -> {
+@@ -51,7 +52,7 @@ void returnsCoreAuthenticationResultUsingOneRoleSnapshot() {
+         AuthService authService = service(
+                 userQueryPort,
+                 code -> true,
+-                (raw, stored) -> "{noop}".concat(raw).equals(stored),
++                new com.ho.account.auth.core.infrastructure.security.DelegatingPasswordVerifier(),
+                 tokenIssuerPort,
+                 new RecordingLoginAttemptPort());
+ 
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthUserRoleAssignmentServiceTest.java b/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthUserRoleAssignmentServiceTest.java
+index eb44dc165323865717bcb91128b812dd7b05592a..6eadd6ad55d909910736812fdac8ade370c031d1 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthUserRoleAssignmentServiceTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/application/service/AuthUserRoleAssignmentServiceTest.java
+@@ -19,6 +19,10 @@ class AuthUserRoleAssignmentServiceTest {
+     private static final Instant NOW = Instant.parse("2026-07-14T00:00:00Z");
+     private static final Clock CLOCK = Clock.fixed(NOW, ZoneOffset.UTC);
+ 
++    private static String dynamicBcrypt(String raw) {
++        return "{bcrypt}" + new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder().encode(raw);
++    }
++
+     @Test
+     void replaceRoleAssignmentsNormalizesRolesAndBuildsIdempotentReplacement() {
+         AtomicReference<AuthUserRoleAssignmentPersistencePort.RoleAssignmentReplacement> saved =
+@@ -27,7 +31,7 @@ void replaceRoleAssignmentsNormalizesRolesAndBuildsIdempotentReplacement() {
+             saved.set(replacement);
+             return new AuthUser(
+                     replacement.username(),
+-                    "{noop}pw",
++                    dynamicBcrypt("pw123"),
+                     "FIN",
+                     true,
+                     false,
+@@ -59,7 +63,7 @@ void replaceRoleAssignmentsReturnsOnlyRolesEffectiveAtServiceClock() {
+         AuthUserRoleAssignmentService service = new AuthUserRoleAssignmentService(replacement ->
+                 new AuthUser(
+                         replacement.username(),
+-                        "{noop}pw",
++                        dynamicBcrypt("pw123"),
+                         "FIN",
+                         true,
+                         false,
+@@ -113,7 +117,7 @@ void replaceRoleAssignmentsRequiresApprovalTraceId() {
+     private AuthUserRoleAssignmentService service() {
+         return new AuthUserRoleAssignmentService(replacement -> new AuthUser(
+                 replacement.username(),
+-                "{noop}pw",
++                dynamicBcrypt("pw123"),
+                 true,
+                 false,
+                 List.of("ROLE_ADMIN")), CLOCK);
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/InMemoryAuthUserRoleAssignmentAdapterTest.java b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/InMemoryAuthUserRoleAssignmentAdapterTest.java
+index dd06a7af59c21d475864c3baf85ef2434020540e..9be304aff89f9b991cefb080d8af2f59d2879b8d 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/InMemoryAuthUserRoleAssignmentAdapterTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/InMemoryAuthUserRoleAssignmentAdapterTest.java
+@@ -69,7 +69,7 @@ private InMemoryAuthUserQueryAdapter queryAdapter() {
+         AuthModuleProperties properties = new AuthModuleProperties();
+         AuthModuleProperties.User user = new AuthModuleProperties.User();
+         user.setUsername("admin");
+-        user.setPassword("{noop}1234");
++        user.setPassword("{bcrypt}" + new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder().encode("admin123"));
+         user.setDepartmentCode("FIN");
+         user.setRoles(List.of("ROLE_ADMIN"));
+         properties.setUsers(List.of(user));
+diff --git a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/JpaAuthUserPersistenceAdapterTest.java b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/JpaAuthUserPersistenceAdapterTest.java
+index 52d64aefe7f0d4401bb5bf1d634a9e2299d58f1c..34e921b8bc5a863897cba05ad507365522959bcb 100644
+--- a/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/JpaAuthUserPersistenceAdapterTest.java
++++ b/auth/core/src/test/java/com/ho/account/auth/core/infrastructure/persistence/JpaAuthUserPersistenceAdapterTest.java
+@@ -50,7 +50,7 @@ void findByUsernameLoadsApprovedEffectiveRoleAssignments() {
+                 .orElseThrow();
+ 
+         assertThat(user.getUsername()).isEqualTo("teller");
+-        assertThat(user.getStoredPassword()).isEqualTo("{noop}1234");
++        assertThat(user.getStoredPassword()).startsWith("{bcrypt}");
+         assertThat(user.getDepartmentCode()).isEqualTo("BR001");
+         assertThat(user.getRoleVersion()).isEqualTo(3L);
+         assertThat(user.getRoleAssignments()).hasSize(3);
+@@ -62,7 +62,7 @@ void seedRunnerPersistsConfiguredUsersOnlyWhenMissing() throws Exception {
+         AuthModuleProperties properties = new AuthModuleProperties();
+         AuthModuleProperties.User configured = new AuthModuleProperties.User();
+         configured.setUsername("ops");
+-        configured.setPassword("{noop}ops");
++        configured.setPassword(dynamicBcrypt("ops123"));
+         configured.setDepartmentCode("OPS");
+         configured.setRoles(List.of("ROLE_OPS", "ROLE_AUDITOR"));
+         properties.setUsers(List.of(configured));
+@@ -157,7 +157,7 @@ private RoleAssignmentReplacement replacement(
+     private AuthUserJpaEntity userWithRoles() {
+         AuthUserJpaEntity user = new AuthUserJpaEntity(
+                 "teller",
+-                "{noop}1234",
++                dynamicBcrypt("teller123"),
+                 "BR001",
+                 true,
+                 false,
+@@ -183,6 +183,10 @@ private AuthUserJpaEntity userWithRoles() {
+         return user;
+     }
+ 
++    private static String dynamicBcrypt(String raw) {
++        return "{bcrypt}" + new org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder().encode(raw);
++    }
++
+     @SpringBootConfiguration
+     @EnableAutoConfiguration
+     @EnableJpaRepositories(basePackageClasses = AuthUserJpaRepository.class)
